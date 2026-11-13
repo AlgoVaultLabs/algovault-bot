@@ -25,7 +25,9 @@ from telegram.ext import (
 
 from datetime import datetime, timezone
 
-from . import adoption, asset_universe, batch, keyboards, messages, referral, referral_client, wizard
+from . import (
+    adoption, asset_universe, batch, keyboards, messages, referral, referral_client, remove_picker, wizard,
+)
 from .messages import STARS_INTEREST_TOAST
 from .admin import handle_stats as admin_handle_stats
 from .coverage_nudge import compute_coverage_estimate, format_nudge, format_nudge_short
@@ -212,9 +214,10 @@ CURATED_COMMANDS: list[BotCommand] = [
     BotCommand("call", "One-shot BUY/SELL/HOLD call for a coin"),
     BotCommand("funding", "Cross-venue funding-rate arbitrage scan"),
     BotCommand("list", "Show your watches + scan digests"),
-    BotCommand("unwatch", "Remove a watch"),
+    BotCommand("unwatch", "Remove a watch (tap from your list)"),
     BotCommand("unwatchall", "Clear your entire watchlist"),
-    BotCommand("unscanwatch", "Stop a scan digest"),
+    BotCommand("unscanwatch", "Stop a scan digest (tap from your list)"),
+    BotCommand("unscanwatchall", "Stop all your scan digests"),
     BotCommand("referral", "Invite friends — they get bonus calls, you earn"),
     BotCommand("upgrade", "Plans and pricing — upgrade in two taps"),
     BotCommand("help", "Full command list"),
@@ -853,6 +856,14 @@ def _parse_scanwatch_args(args: list[str]) -> tuple[int, str, str, str, str | No
     seen_tf = False
     for raw in args:
         tok = raw.strip()
+        # TG-UNWATCH-BUTTONS-W1: /list prints "top 20 on BINGX", so accept that spelling back —
+        # a bare `top` is a filler word and `top20` is TOP_N. Never shadows a real lens token.
+        low = tok.lower()
+        if low.startswith("top") and low not in recognized_rank_tokens():
+            if low == "top":
+                continue
+            if low[3:].isdigit():
+                tok = low[3:]
         if tok.isdigit():
             n = int(tok)
             if not 1 <= n <= 100:
@@ -927,7 +938,9 @@ def handle_scanwatch(
 def handle_unscanwatch(
     db: Database, chat_id: int, username: str | None, lang_code: str | None, args: list[str]
 ) -> str:
-    """Remove a scheduled scan-digest subscription (matched by TOP_N/TF/EXCHANGE)."""
+    """Remove a scheduled scan-digest subscription (matched by TOP_N/TF/EXCHANGE/lens) — the TYPED
+    path. TG-UNWATCH-BUTTONS-W1: a bare /unscanwatch never reaches here; the adapter opens the
+    tap-to-remove picker instead, because the all-defaults key silently missed every other row."""
     db.upsert_subscriber(chat_id, username, lang_code)
     try:
         top_n, timeframe, exchange, _, rank = _parse_scanwatch_args(list(args))
@@ -938,7 +951,10 @@ def handle_unscanwatch(
     lens = "" if rank_by == "oi" else f" [{rank_label(rank_by)}]"
     if removed:
         return f"Removed scan digest — top {top_n} on {exchange} @ {timeframe}{lens}."
-    return f"No scan digest found for top {top_n} on {exchange} @ {timeframe}{lens}. See /list."
+    return (
+        f"No scan digest found for top {top_n} on {exchange} @ {timeframe}{lens}. "
+        "Send /unscanwatch on its own to pick one from your list."
+    )
 
 
 def _format_scan_watch_section(scan_rows: list) -> str:
@@ -948,8 +964,13 @@ def _format_scan_watch_section(scan_rows: list) -> str:
         return ""
     lines = ["🔁 Scheduled scan digests:"]
     for r in scan_rows:
-        lines.append(f"  • top {r['top_n']} on {r['exchange']} @ {r['timeframe']} — every {r['cadence']}")
-    lines.append("Remove one with /unscanwatch <TOP_N> <TF> <EXCHANGE>.")
+        # TG-UNWATCH-BUTTONS-W1: the lens is part of the digest's identity — show it when it
+        # is not the default, or two digests on one TOP_N/TF/EXCH read as duplicates.
+        lens = "" if r["rank_by"] == "oi" else f" · {rank_label(r['rank_by'])}"
+        lines.append(
+            f"  • top {r['top_n']} on {r['exchange']} @ {r['timeframe']}{lens} — every {r['cadence']}"
+        )
+    lines.append("Tap /unscanwatch to stop one, or /unscanwatchall to stop them all.")
     return "\n".join(lines)
 
 
@@ -1322,6 +1343,11 @@ def _user_meta(update: Update) -> tuple[int, str | None, str | None]:
     username = user.username if user else None
     lang = user.language_code if user else None
     return chat_id, username, lang
+
+
+async def _send_picker(message: Message, picker: remove_picker.Picker) -> None:
+    """TG-UNWATCH-BUTTONS-W1: reply with a picker's text + its keyboard (None = no buttons)."""
+    await message.reply_text(picker.text, reply_markup=picker.markup, disable_web_page_preview=True)
 
 
 def register_handlers(app: Application, db: Database) -> None:
@@ -1729,8 +1755,59 @@ def register_handlers(app: Application, db: Database) -> None:
             return
         chat_id, username, lang = _user_meta(update)
         args = ctx.args or []
+        if not args:
+            # TG-UNWATCH-BUTTONS-W1: bare → tap-to-remove picker (never the all-defaults key).
+            db.upsert_subscriber(chat_id, username, lang)
+            await _send_picker(update.message, remove_picker.scan_picker(db, chat_id))
+            return
         reply = handle_unscanwatch(db, chat_id, username, lang, args)
         await update.message.reply_text(reply, disable_web_page_preview=True)
+
+    async def _unscanwatchall(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message is None:
+            return
+        chat_id, username, lang = _user_meta(update)
+        db.upsert_subscriber(chat_id, username, lang)
+        await _send_picker(update.message, remove_picker.open_unscanwatchall(db, chat_id))
+
+    async def _on_unscanwatchall_callback(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handles the /unscanwatchall [Yes, stop all] / [Cancel] taps."""
+        query = update.callback_query
+        if query is None or query.data is None:
+            return
+        await query.answer()
+        chat_id = query.from_user.id if query.from_user else 0
+        text = remove_picker.commit_unscanwatchall(db, chat_id, query.data.split(":")[-1])
+        try:
+            await query.edit_message_text(text)
+        except Exception as e:  # noqa: BLE001 — message may be uneditable; log + drop
+            log.warning("unscanwatchall callback edit failed chat_id=%s err=%s", chat_id, e)
+
+    _picker_taps = {
+        "rmw": remove_picker.tap_remove_watch,
+        "rmwp": remove_picker.tap_page_watch,
+        "rms": remove_picker.tap_remove_scan,
+        "rmsp": remove_picker.tap_page_scan,
+    }
+
+    async def _on_remove_picker_callback(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """TG-UNWATCH-BUTTONS-W1: a tap on a /unwatch or /unscanwatch picker button. The delete
+        is keyed on the TAPPER (from_user.id), so a button can only remove the tapper's rows."""
+        query = update.callback_query
+        if query is None or query.data is None:
+            return
+        await query.answer()
+        tap = _picker_taps.get(query.data.split(":", 1)[0])
+        if tap is None:
+            return
+        chat_id = query.from_user.id if query.from_user else 0
+        picker = tap(db, chat_id, query.data)
+        try:
+            await query.edit_message_text(
+                picker.text, reply_markup=picker.markup, disable_web_page_preview=True
+            )
+        except Exception as e:  # noqa: BLE001 — e.g. "message is not modified"; log + drop
+            log.warning("remove-picker callback edit failed chat_id=%s err=%s", chat_id, e)
 
     async def _regime(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
@@ -1846,6 +1923,11 @@ def register_handlers(app: Application, db: Database) -> None:
         chat_id, username, lang = _user_meta(update)
         _maybe_fire_first_command_event(db, chat_id)
         args = ctx.args or []
+        if not args:
+            # TG-UNWATCH-BUTTONS-W1: bare → tap-to-remove picker, 8 per page.
+            db.upsert_subscriber(chat_id, username, lang)
+            await _send_picker(update.message, remove_picker.watch_picker(db, chat_id))
+            return
         reply = handle_unwatch(db, chat_id, username, lang, args)
         await update.message.reply_text(reply, disable_web_page_preview=True)
 
@@ -1965,6 +2047,16 @@ def register_handlers(app: Application, db: Database) -> None:
         ),
     ))
     app.add_handler(CommandHandler("unscanwatch", _unscanwatch))
+    # TG-UNWATCH-BUTTONS-W1 — /unscanwatchall + the tap-to-remove pickers.
+    app.add_handler(CommandHandler("unscanwatchall", _unscanwatchall))
+    app.add_handler(
+        CallbackQueryHandler(_on_unscanwatchall_callback, pattern=remove_picker.SCAN_ALL_PATTERN)
+    )
+    for _pattern in (
+        remove_picker.WATCH_RM_PATTERN, remove_picker.WATCH_PAGE_PATTERN,
+        remove_picker.SCAN_RM_PATTERN, remove_picker.SCAN_PAGE_PATTERN,
+    ):
+        app.add_handler(CallbackQueryHandler(_on_remove_picker_callback, pattern=_pattern))
     # On-demand per-coin pulls for the bot-flagged get_market_regime /
     # get_trade_call (additive surface; recurring side is /watch …regime|calls).
     app.add_handler(CommandHandler("regime", _regime))

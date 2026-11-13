@@ -350,9 +350,10 @@ def help_message(monthly_total: int, daily_total: int) -> str:
     "\n"
     "━━ Manage ━━\n"
     "📋 /list                          your watchlist\n"
-    '✂️ /unwatch <coin> <timeframe>    remove one ("all" works for either)\n'
+    "✂️ /unwatch                       tap a watch to remove it\n"
     "🧹 /unwatchall                    clear everything\n"
-    "🔕 /unscanwatch [how many] [timeframe] [exchange]   stop a scan digest\n"
+    "🔕 /unscanwatch                   tap a scan digest to stop it\n"
+    "🧹 /unscanwatchall                stop every scan digest\n"
     "🎁 /referral                      invite friends, earn rewards\n"
     "\n"
     "Power moves:\n"
@@ -566,6 +567,64 @@ def unwatchall_done_message(n: int) -> str:
     return f"🗑️ Cleared your watchlist — removed {n} watch{'es' if n != 1 else ''}."
 
 
+# ── TG-UNWATCH-BUTTONS-W1 — tap-to-remove pickers + /unscanwatchall copy ──
+
+PICKER_BTN_PREV: Final = "◀ Prev"
+PICKER_BTN_NEXT: Final = "Next ▶"
+UNSCANWATCHALL_BTN_YES: Final = "Yes, stop all"
+UNSCANWATCHALL_BTN_CANCEL: Final = "Cancel"
+
+
+def _page_suffix(page: int, n_pages: int) -> str:
+    return f" Page {page + 1}/{n_pages}." if n_pages > 1 else ""
+
+
+def unwatch_picker_message(n: int, page: int, n_pages: int) -> str:
+    return (
+        f"✂️ Tap a watch to remove it — {n} on your list.{_page_suffix(page, n_pages)}\n"
+        "Or /unwatchall to clear everything."
+    )
+
+
+def unwatch_picker_empty_message() -> str:
+    return "Your watchlist is empty — nothing to remove. Start one with /watch BTC 4h."
+
+
+def watch_already_removed_message() -> str:
+    return "That watch was already removed."
+
+
+def unscanwatch_picker_message(n: int, page: int, n_pages: int) -> str:
+    return (
+        f"🔕 Tap a scan digest to stop it — {n} active.{_page_suffix(page, n_pages)}\n"
+        "Or /unscanwatchall to stop them all."
+    )
+
+
+def unscanwatch_picker_empty_message() -> str:
+    return "You have no scan digests — nothing to stop. Start one with /scanwatch."
+
+
+def scan_watch_removed_message(top_n: int, timeframe: str, exchange: str, lens: str) -> str:
+    return f"🗑️ Stopped scan digest — top {top_n} · {exchange} · {timeframe} · {lens}."
+
+
+def scan_watch_already_removed_message() -> str:
+    return "That scan digest was already stopped."
+
+
+def unscanwatchall_confirm_message(n: int) -> str:
+    return f"Stop all {n} scan digest{'s' if n != 1 else ''}? This can't be undone."
+
+
+def unscanwatchall_done_message(n: int) -> str:
+    return f"🗑️ Stopped all scan digests — removed {n}."
+
+
+def removal_cancelled_message() -> str:
+    return "Cancelled — nothing removed."
+
+
 def usage_watch_message() -> str:
     return (
         # TG-COPY-DEFAULTS-VENUES-W1 (R3): fires only on UNPARSEABLE /watch — bare
@@ -586,7 +645,8 @@ def usage_watch_message() -> str:
 
 def usage_unwatch_message() -> str:
     return (
-        "Usage: /unwatch <COIN> <TF> [EXCH]   (TF/EXCH can be \"all\")\n"
+        "Send /unwatch on its own to tap a watch off your list.\n"
+        "Or type: /unwatch <COIN> <TF> [EXCH]   (TF/EXCH can be \"all\")\n"
         "Example: /unwatch BTC 4h"
     )
 

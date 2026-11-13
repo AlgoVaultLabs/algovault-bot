@@ -1402,6 +1402,12 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def remove_all_scan_watches(self, chat_id: int) -> int:
+        """TG-UNWATCH-BUTTONS-W1: remove every scan digest for one user. Returns rows removed."""
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM scan_watches WHERE chat_id = ?", (chat_id,))
+            return cur.rowcount
+
     def list_scan_watches(self, chat_id: int) -> list[sqlite3.Row]:
         with self._cursor() as cur:
             cur.execute(

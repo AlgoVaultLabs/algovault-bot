@@ -42,9 +42,10 @@ Scan lenses (how to rank the top coins):
 
 ━━ Manage ━━
 📋 /list                          your watchlist
-✂️ /unwatch <coin> <timeframe>    remove one ("all" works for either)
+✂️ /unwatch                       tap a watch to remove it
 🧹 /unwatchall                    clear everything
-🔕 /unscanwatch [how many] [timeframe] [exchange]   stop a scan digest
+🔕 /unscanwatch                   tap a scan digest to stop it
+🧹 /unscanwatchall                stop every scan digest
 🎁 /referral                      invite friends, earn rewards
 
 Power moves:
