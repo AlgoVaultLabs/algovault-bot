@@ -318,7 +318,20 @@ def build_handlers(
                 key, source = text, "bare"
         if key is None:
             return  # not ours — group 0 handles it as before
-        await submit_key(update, key, source)
+        # 🛑 ONCE A KEY IS TAKEN, THIS UPDATE ENDS HERE — whatever happens inside the flow.
+        # PTB hands an update to the next handler group when a handler raises and no error
+        # handler stops it, and group 0 holds the wizards: one parked at "Type a ticker:" answers
+        # "Invalid coin '<text>'", which re-posts the key step (b) just deleted (review 1,
+        # finding 2). A Telegram TimedOut on the confirmation or a SQLite lock past its timeout
+        # is enough. So the failure is logged — the chat id only, never the key — and the stop
+        # below is unconditional. The command paths (`/signin <key>`, `/start auth_<key>`) need
+        # no such guard: they are group 0 themselves, no handler group follows it, and the
+        # wizards' text states exclude commands (pinned by the real-dispatch test).
+        try:
+            await submit_key(update, key, source)
+        except Exception:  # noqa: BLE001 — a taken key must never fall through to group 0
+            chat_id = update.effective_chat.id if update.effective_chat else 0
+            log.exception('{"event": "signin_submit_failed", "chat_id": %d}', chat_id)
         raise ApplicationHandlerStop
 
     return [

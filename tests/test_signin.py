@@ -14,21 +14,25 @@ The mutation this file must catch (R1.4): delete the private-chat check in `subm
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
-from telegram import ForceReply, Message
+from telegram import Chat, ForceReply, Message, MessageEntity, Update, User
+from telegram.error import TimedOut
 from telegram.ext import (
+    ApplicationBuilder,
     ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
+    ConversationHandler,
     MessageHandler,
 )
 
-from algovault_bot import keyboards, messages, signin
+from algovault_bot import keyboards, messages, signin, wizard
 from algovault_bot.db import Database
 from algovault_bot.handlers import CURATED_COMMANDS, register_handlers
 from algovault_bot.link_validator import KeyCheck
@@ -64,18 +68,23 @@ RETRY = messages.link_could_not_verify_message()
 
 class _Msg:
     """A message double that records replies and deletion. `delete_fails` simulates a chat where
-    the bot has no right to delete (or a message older than 48 h)."""
+    the bot has no right to delete (or a message older than 48 h); `reply_raises` simulates a
+    Telegram send that fails (a TimedOut / NetworkError on the confirmation)."""
 
     def __init__(self, text: str = "", *, chat_id: int = 42, chat_type: str = PRIVATE,
-                 reply_to: Any = None, delete_fails: bool = False) -> None:
+                 reply_to: Any = None, delete_fails: bool = False,
+                 reply_raises: BaseException | None = None) -> None:
         self.text = text
         self.chat = SimpleNamespace(id=chat_id, type=chat_type)
         self.reply_to_message = reply_to
         self.replies: list[tuple[str, Any, dict]] = []
         self.deleted = False
         self._delete_fails = delete_fails
+        self._reply_raises = reply_raises
 
     async def reply_text(self, text: str, reply_markup: Any = None, **kw: Any) -> None:
+        if self._reply_raises is not None:
+            raise self._reply_raises
         self.replies.append((text, reply_markup, kw))
 
     async def delete(self) -> None:
@@ -440,6 +449,121 @@ def test_any_reply_to_the_prompt_is_an_attempt(tmp_db: Database) -> None:
 def test_the_key_handler_registers_ahead_of_the_wizards(tmp_db: Database) -> None:
     _handler, group = _text_handler(tmp_db)
     assert group < 0
+
+
+# ── review 1, finding 2 — a taken key ENDS the update, whatever fails after ─
+#
+# PTB hands an update to the next handler group when a handler raises and no error handler stops
+# it. A key the group -1 handler has taken must never reach group 0: the watch wizard parked at
+# "Type a ticker:" answers "Invalid coin '<text>'", which re-posts the key step (b) just deleted.
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _Msg(LIVE_KEY, reply_raises=TimedOut("simulated sendMessage timeout")),
+    lambda: _prompt_reply(LIVE_KEY, reply_raises=TimedOut("simulated sendMessage timeout")),
+], ids=["bare", "reply_to_B2"])
+def test_a_failed_confirmation_still_ends_the_update(
+    tmp_db: Database, caplog: pytest.LogCaptureFixture, make: Any
+) -> None:
+    caplog.set_level("INFO")
+    msg = make()
+    v = _paste(tmp_db, msg)
+    assert v.stopped, "the update must stop at group -1 even when the reply raises"
+    assert msg.deleted, "(b) ran before the failure"
+    failed = [r for r in caplog.records if "signin_submit_failed" in r.getMessage()]
+    assert failed, "the failure is logged"
+    # Neither the line nor its traceback may carry the key.
+    rendered = [caplog.handler.format(r) for r in caplog.records]
+    assert all(LIVE_KEY not in line for line in rendered)
+    assert any("TimedOut" in line for line in rendered), "the traceback is kept for forensics"
+
+
+def test_a_failure_inside_the_linker_still_ends_the_update(tmp_db: Database) -> None:
+    """A SQLite lock past its timeout, raised from inside the linker."""
+    handler, _group = _text_handler(tmp_db)
+    msg = _Msg(LIVE_KEY)
+    with patch("algovault_bot.handlers.validate_api_key",
+               side_effect=sqlite3.OperationalError("database is locked")), \
+         patch("algovault_bot.signin.read_state", return_value=STATE):
+        with pytest.raises(ApplicationHandlerStop):
+            _run(handler.callback(_update(msg), SimpleNamespace(args=[])))
+    assert msg.deleted and not msg.replies
+
+
+# The same failure through REAL PTB dispatch and the REAL registration, for every path that takes
+# a key. The watch wizard is parked at W_COIN for chat 42 — an abandoned "Type a ticker:" step,
+# which persists until a restart because that conversation has no timeout.
+
+_B2_FROM_BOT = Message(
+    message_id=1,
+    date=datetime.now(timezone.utc),
+    chat=Chat(id=42, type=PRIVATE),
+    from_user=User(id=7, first_name="bot", is_bot=True),
+    text=B2,
+)
+
+
+def _real_message(path: str) -> Message:
+    base: dict[str, Any] = {
+        "message_id": 2,
+        "date": datetime.now(timezone.utc),
+        "chat": Chat(id=42, type=PRIVATE),
+        "from_user": User(id=42, first_name="t", is_bot=False),
+    }
+    if path == "bare":
+        return Message(text=LIVE_KEY, **base)
+    if path == "reply_to_B2":
+        return Message(text=LIVE_KEY, reply_to_message=_B2_FROM_BOT, **base)
+    command = {"signin_command": f"/signin {LIVE_KEY}", "start_auth": f"/start auth_{LIVE_KEY}"}[path]
+    head = command.split(" ", 1)[0]
+    return Message(
+        text=command,
+        entities=(MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=len(head)),),
+        **base,
+    )
+
+
+def _offline_app() -> Any:
+    """A real Application that never talks to Telegram. A CommandHandler reads the bot's username
+    (for `/cmd@bot`), which `get_me()` would normally fill — set it by hand instead."""
+    app = ApplicationBuilder().token("123456:TESTTOKEN").build()
+    app._initialized = True
+    app.bot._bot_user = User(id=7, first_name="bot", is_bot=True, username="algovaultofficialbot")
+    return app
+
+
+@pytest.mark.parametrize("fail_confirmation", [False, True], ids=["ok", "reply_raises"])
+@pytest.mark.parametrize("path", ["bare", "reply_to_B2", "signin_command", "start_auth"])
+def test_real_dispatch_never_echoes_a_key(
+    tmp_db: Database, path: str, fail_confirmation: bool
+) -> None:
+    app = _offline_app()
+    register_handlers(app, tmp_db)
+    wizard_conv = next(h for grp in app.handlers.values() for h in grp
+                       if isinstance(h, ConversationHandler) and h.name == "watch_wizard")
+    wizard_conv._conversations[(42, 42)] = wizard.W_COIN
+    sent: list[str] = []
+
+    async def fake_reply_text(self: Message, text: str, *a: Any, **k: Any) -> None:
+        if fail_confirmation and text.startswith("✅"):
+            raise TimedOut("simulated sendMessage timeout")
+        sent.append(text)
+
+    async def fake_delete(self: Message, *a: Any, **k: Any) -> bool:
+        return True
+
+    with patch.object(Message, "reply_text", fake_reply_text), \
+         patch.object(Message, "delete", fake_delete), \
+         patch("algovault_bot.handlers.validate_api_key", return_value=VALID), \
+         patch("algovault_bot.signin.read_state", return_value=STATE):
+        msg = _real_message(path)
+        msg.set_bot(app.bot)
+        _run(app.process_update(Update(update_id=1, message=msg)))
+
+    assert not any(LIVE_KEY in s for s in sent), f"the bot re-posted the key: {sent}"
+    assert _linked(tmp_db) == (LIVE_KEY, "starter")
+    if not fail_confirmation:
+        assert sent == [B3_FIRST]
 
 
 # ── the /start auth_ guard: (a) + (b), then its existing path ──────────────
