@@ -712,36 +712,88 @@ def symbol_unknown_message(coin: str, exchange: str) -> str:
 # replacement dict unwritable.
 
 
-def link_first_time_message(tier: str, monthly_total: int) -> str:
-    return (
-        f"✅ Linked! Your AlgoVault {tier} subscription is connected to this Telegram chat.\n"
-        f"Alerts here now draw down your plan allowance instead of the free {monthly_total}/mo cap."
-    )
+# ── TG-SIGNIN-W1 — 🔑 Sign In (§Copy B, verbatim; approved by Mr.1 2026-11-15) ───────────────
+#
+# Every sign-in confirmation — a pasted key, the `/start auth_` deep link, and (CH3) the automatic
+# sign-in after a Telegram checkout — renders through the functions below and ONE quota line. The
+# plan figures in that line come from the server's plan mirror (`db.update_plan_mirror`), never
+# from this module: it states only what it was handed.
+
+#: B1 — the `/signin` command description (the `/` menu and Menu button).
+SIGNIN_COMMAND_DESCRIPTION: Final = "🔑 Sign in with your API key"
+#: B2's first line. `signin.prompt_reply_key` recognises a reply to the prompt by it.
+SIGNIN_PROMPT_FIRST_LINE: Final = "🔑 Paste your AlgoVault API key (it starts with av_live_)."
+#: B2 — sent with a ForceReply, so the user's next message is a reply to this one.
+SIGNIN_PROMPT: Final = (
+    f"{SIGNIN_PROMPT_FIRST_LINE}\n"
+    "It's in your welcome email, or at https://api.algovault.com/account"
+)
+#: B7 — a free key needs no sign-in: the chat already has the free allowance.
+SIGNIN_FREE_KEY: Final = (
+    "That's a free key — no sign-in needed. This chat already has its free allowance.\n"
+    "Upgrade any time: /upgrade"
+)
+#: B8 — a key, or the prompt, in a group. Sent with `keyboards.open_private_chat_kb`.
+SIGNIN_PRIVATE_ONLY: Final = "🔒 For your security, sign in in a private chat with me."
+#: B9 — the per-chat attempt limit (`signin.FailureLimiter`).
+SIGNIN_TOO_MANY_ATTEMPTS: Final = "Too many attempts. Try again in an hour."
 
 
-def link_tier_changed_message(prev_tier: str | None, new_tier: str) -> str:
-    prev = prev_tier or "free"
-    return (
-        f"✅ Subscription updated: {prev} → {new_tier}.\n"
-        "Alerts here draw down your plan allowance."
-    )
+def quota_line(used: int, total: int | None, reset: str) -> str:
+    """The live quota line under every sign-in confirmation (§Copy `quota_line`).
+
+    `used` / `total` are the PLAN mirror's figures, which the caller has just refreshed from the
+    server; `reset` is `quota.reset_sentence("plan", …)`, the one reset derivation. `total is None`
+    is a plan with no ceiling: the line then states what was used and nothing else — it never
+    claims "unlimited", because the bot has not been told that.
+    """
+    if total is None:
+        return f"📊 Quota: {used:,} calls used"
+    return f"📊 Quota: {used:,} / {total:,} calls · {reset}"
 
 
-def link_already_linked_message(tier: str) -> str:
-    return (
-        f"This Telegram chat is already linked to your {tier} subscription. "
-        "Alerts here draw down your plan allowance."
-    )
+def quota_line_unread(total: int) -> str:
+    """The quota line when the plan read failed: the plan's size from the LADDER mirror.
+
+    A key in its first minute can read as unknown (the server finds it through Stripe search),
+    so a failed read is expected right after a purchase. What the plan holds is still true then;
+    how much of it is used is not known, so no usage is stated.
+    """
+    return f"📊 Quota: {total:,} calls / 30 days"
+
+
+def _with_quota(head: str, quota: str | None) -> str:
+    """B3/B10's two lines. A missing quota line (no figure the bot can state) drops the line —
+    it is never guessed."""
+    return f"{head}\n{quota}" if quota else head
+
+
+def link_first_time_message(tier: str, quota: str | None) -> str:
+    """B3 — the first sign-in of this chat."""
+    return _with_quota(f"✅ Signed in — {tier.capitalize()} plan", quota)
+
+
+def link_tier_changed_message(prev_tier: str | None, new_tier: str, quota: str | None) -> str:
+    """B3 — a re-sign-in with a key on a different plan."""
+    prev = (prev_tier or "free").capitalize()
+    return _with_quota(f"✅ Plan updated: {prev} → {new_tier.capitalize()}", quota)
+
+
+def link_already_linked_message(tier: str, quota: str | None) -> str:
+    """B3 — the same plan, signed in again."""
+    return _with_quota(f"✅ Already signed in — {tier.capitalize()} plan", quota)
 
 
 def link_invalid_key_message() -> str:
-    """Shown ONLY on a DETERMINED negative — the server told us there is no active
+    """B6 — shown ONLY on a DETERMINED negative: the server told us there is no active
     subscription behind this key. OPS-BOT-LINKED-TIER-REFRESH-W1 CH1: it used to be shown
-    for "we could not check" too, which is why the retry message below exists."""
+    for "we could not check" too, which is why the retry message below exists.
+
+    TG-SIGNIN-W1: the second line is there because a key in its first minute can read as
+    unknown — the server finds it through Stripe search, which lags a fresh write."""
     return (
-        "❌ That signup link wasn't recognized. The API key in the link is "
-        "either expired or doesn't match an active subscription.\n"
-        "Sign up or recover your key: https://api.algovault.com/signup?plan=starter"
+        "❌ Key not recognized. Check it and try again.\n"
+        "Just subscribed? Your key can take a minute to activate."
     )
 
 

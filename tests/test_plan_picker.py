@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from telegram import Message
+from telegram import InlineKeyboardMarkup, Message
 from telegram.ext import CallbackQueryHandler, CommandHandler
 
 from algovault_bot import keyboards, messages
@@ -460,6 +460,18 @@ def test_mnu_help_now_carries_the_picker_too(db: Database) -> None:
     _text, markup = q.message.replies[0]
     assert markup is not None
     assert all("utm_campaign=help_message" in u for u in _urls(markup))
+    # TG-SIGNIN-W1: the same 🔑 Sign In row as the typed /help, above the same picker.
+    assert _sku_rows(_without_signin_row(markup)) == [2, 2]
+
+
+def _without_signin_row(kb):  # noqa: ANN001
+    """TG-SIGNIN-W1 R1.1 puts ONE 🔑 Sign In row above /help's picker. Assert that row exactly,
+    then hand back the picker block, which must still be the picker every money surface shows."""
+    first = kb.inline_keyboard[0]
+    assert [(b.text, b.callback_data) for b in first] == [
+        (keyboards.SIGNIN_BUTTON_LABEL, keyboards.SIGNIN_CALLBACK)
+    ]
+    return InlineKeyboardMarkup(kb.inline_keyboard[1:])
 
 
 def test_the_help_command_carries_the_picker(db: Database) -> None:
@@ -467,7 +479,7 @@ def test_the_help_command_carries_the_picker(db: Database) -> None:
     asyncio.run(_command(db, "help")(upd, SimpleNamespace(args=[], user_data={})))
     _text, markup = upd.message.replies[0]
     assert markup is not None
-    assert _sku_rows(markup) == [2, 2]
+    assert _sku_rows(_without_signin_row(markup)) == [2, 2]
     assert all("utm_campaign=help_message" in u for u in _urls(markup))
 
 
@@ -480,7 +492,7 @@ def test_every_money_surface_renders_the_SAME_picker(db: Database) -> None:
     shapes.append(upd.message.replies[0][1])
     upd2 = _FakeUpdate()
     asyncio.run(_command(db, "help")(upd2, SimpleNamespace(args=[], user_data={})))
-    shapes.append(upd2.message.replies[0][1])
+    shapes.append(_without_signin_row(upd2.message.replies[0][1]))
     q = _FakeQuery("mnu:upgrade", 909)
     asyncio.run(_menu_router(db).callback(SimpleNamespace(callback_query=q), SimpleNamespace()))
     shapes.append(q.message.replies[0][1])

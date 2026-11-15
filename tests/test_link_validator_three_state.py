@@ -293,7 +293,8 @@ def test_handle_link_three_distinct_outcomes(tmp_db: Database) -> None:
         indet_reply = handle_link(tmp_db, 3, "c", "en", SENTINEL_KEY)
 
     assert len({valid_reply, invalid_reply, indet_reply}) == 3
-    assert "✅ Linked!" in valid_reply
+    # TG-SIGNIN-W1 R1.3 — the confirmation is §Copy B3 now (plus the quota line).
+    assert valid_reply.startswith("✅ Signed in — Starter plan")
     assert invalid_reply.startswith("❌")
     assert indet_reply.startswith("⏳")
 
@@ -305,6 +306,8 @@ def test_indeterminate_reply_does_not_blame_the_key_and_offers_no_signup(
         reply = handle_link(tmp_db, 7, "a", "en", SENTINEL_KEY)
     lowered = reply.lower()
     assert "wasn't recognized" not in lowered
+    # TG-SIGNIN-W1: B6 is "Key not recognized" now — an unknown must not borrow it either.
+    assert "not recognized" not in lowered
     assert "expired" not in lowered
     assert "invalid" not in lowered
     # Sending them to signup implies their subscription is the problem — the one claim

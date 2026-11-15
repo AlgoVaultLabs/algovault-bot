@@ -179,7 +179,43 @@ def plan_picker_kb(
     return InlineKeyboardMarkup([starter, pro, _stars_interest_row(campaign)])
 
 
-def main_menu_kb() -> InlineKeyboardMarkup:
+#: TG-SIGNIN-W1 — the 🔑 Sign In button. A CALLBACK in the menu namespace, never a URL: the tap
+#: opens the paste-your-key prompt (`signin.send_prompt`) inside this chat.
+SIGNIN_BUTTON_LABEL: Final = "🔑 Sign In"
+SIGNIN_CALLBACK: Final = "mnu:signin"
+#: B8's button: opens the PRIVATE chat with the bot, straight into the sign-in prompt
+#: (`/start signin`). A key must never be typed where other people can read it.
+OPEN_PRIVATE_CHAT_LABEL: Final = "Open private chat"
+SIGNIN_PRIVATE_DEEP_LINK: Final = "https://t.me/algovaultofficialbot?start=signin"
+
+
+def signin_button() -> InlineKeyboardButton:
+    """The ONE 🔑 Sign In button — the menu and /help both render this, never a copy of it."""
+    return InlineKeyboardButton(SIGNIN_BUTTON_LABEL, callback_data=SIGNIN_CALLBACK)
+
+
+def with_signin_row(markup: InlineKeyboardMarkup | None) -> InlineKeyboardMarkup:
+    """/help's keyboard: the 🔑 Sign In row above whatever the plan picker returned.
+
+    The picker is passed in UNCHANGED, so its rows (and the ⭐ probe row it keeps last) are exactly
+    what every other money surface shows. `None` — the top of the ladder, where the picker offers
+    nothing — still leaves the sign-in row, because a subscriber on any plan may need to sign a
+    chat in.
+    """
+    rows: list[list[InlineKeyboardButton]] = [[signin_button()]]
+    if markup is not None:
+        rows.extend(list(row) for row in markup.inline_keyboard)
+    return InlineKeyboardMarkup(rows)
+
+
+def open_private_chat_kb() -> InlineKeyboardMarkup:
+    """B8's one button — the private chat, opened on the sign-in prompt."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(OPEN_PRIVATE_CHAT_LABEL, url=SIGNIN_PRIVATE_DEEP_LINK)]]
+    )
+
+
+def main_menu_kb(*, signin: bool = True) -> InlineKeyboardMarkup:
     """The /start BotFather-style menu. Watch/Scan → wizards; others → existing handlers.
 
     GROWTH-TG-PLAN-PICKER-W1 R4: ⬆️ Upgrade is now a CALLBACK (`mnu:upgrade`), not a URL button.
@@ -189,7 +225,13 @@ def main_menu_kb() -> InlineKeyboardMarkup:
     That also retires this builder's `source` parameter. It existed solely to thread `utm_medium`
     into the one URL built here; the picker's URLs are now built at the CALLBACK, which is where
     the chat_id — and therefore the acquisition source — is actually available. Threading it into
-    a static menu was carrying a per-user value through a builder that has no user."""
+    a static menu was carrying a per-user value through a builder that has no user.
+
+    TG-SIGNIN-W1: 🔑 Sign In sits beside ⬆️ Upgrade. `/start` passes `signin=False` for a chat that
+    is already signed in; every other caller keeps the default."""
+    last_row = [InlineKeyboardButton("⬆️ Upgrade", callback_data="mnu:upgrade")]
+    if signin:
+        last_row.append(signin_button())
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📈 Watch", callback_data="mnu:watch"),
          InlineKeyboardButton("🔍 Scan", callback_data="mnu:scan")],
@@ -198,7 +240,7 @@ def main_menu_kb() -> InlineKeyboardMarkup:
          InlineKeyboardButton("💰 Funding", callback_data="mnu:funding")],
         [InlineKeyboardButton("📋 My list", callback_data="mnu:list"),
          InlineKeyboardButton("❓ Help", callback_data="mnu:help")],
-        [InlineKeyboardButton("⬆️ Upgrade", callback_data="mnu:upgrade")],
+        last_row,
     ])
 
 

@@ -110,61 +110,132 @@ def _determined_invalid() -> KeyCheck:
     )
 
 
+# TG-SIGNIN-W1 R1.3 — every confirmation is §Copy B3 plus the live quota line. The figures below
+# are DELIBERATELY not any plan's real size: the line must render what the server said, so a
+# renderer that typed a plan's figure would fail here.
+PERIOD_START = "2026-11-16T00:00:00+00:00"
+RESETS = "Resets 16 Dec 2026."  # PERIOD_START + the 30-day window, in the one reset format
+
+
+def _state(used: int | None = 1234, total: int | None = 4321, period_start: str | None = PERIOD_START,
+           tier: str = "starter") -> dict:
+    """An `/api/entitlement/state` 200 body, in the server's own key names."""
+    return {
+        "ok": True, "outcome": "READ", "tier": tier, "used": used, "total": total,
+        "remaining": None if total is None else total - (used or 0), "allowed": True,
+        "limit": None, "period_start": period_start, "daily_day": None, "next_plan": None,
+    }
+
+
+def _link(db: Database, check: KeyCheck, state: dict | None, key: str = TEST_KEY,
+          chat_id: int = 42) -> str:
+    with patch("algovault_bot.handlers.validate_api_key", return_value=check), \
+         patch("algovault_bot.signin.read_state", return_value=state):
+        return handle_link(db, chat_id, "alice", "en", key)
+
+
 def test_handle_link_first_time_starter(tmp_db: Database, _valid_starter: KeyCheck) -> None:
-    with patch("algovault_bot.handlers.validate_api_key", return_value=_valid_starter):
-        reply = handle_link(tmp_db, 42, "alice", "en", TEST_KEY)
-    assert "✅ Linked!" in reply
-    assert "starter" in reply
-    # PRICING-BOT-DELIVERY-METERING-W1 CH6a: the bot no longer states an allowance it was never
-    # told. `_TIER_QUOTA` hard-typed one and had been wrong since the ladder moved.
-    assert "draw down your plan allowance" in reply
+    reply = _link(tmp_db, _valid_starter, _state())
+    assert reply == f"✅ Signed in — Starter plan\n📊 Quota: 1,234 / 4,321 calls · {RESETS}"
     api_key, tier = _linked_state(tmp_db, 42)
     assert api_key == TEST_KEY
     assert tier == "starter"
 
 
+def test_the_quota_line_is_read_FROM_the_mirror_it_just_wrote(
+    tmp_db: Database, _valid_starter: KeyCheck
+) -> None:
+    """R1.3: read_state -> update_plan_mirror (source `signin`) -> used/total from the mirror."""
+    _link(tmp_db, _valid_starter, _state())
+    row = tmp_db.get_subscriber(42)
+    assert (row["plan_used"], row["plan_total"]) == (1234, 4321)
+    assert row["plan_state_source"] == "signin"
+    assert row["plan_state_as_of"] is not None
+    assert row["plan_period_start"] == PERIOD_START
+
+
 def test_handle_link_invalid_key(tmp_db: Database, _determined_invalid: KeyCheck) -> None:
-    with patch(
-        "algovault_bot.handlers.validate_api_key", return_value=_determined_invalid
-    ):
-        reply = handle_link(tmp_db, 42, "alice", "en", TEST_KEY)
-    assert reply.startswith("❌")
-    assert "wasn't recognized" in reply
+    reply = _link(tmp_db, _determined_invalid, _state())
+    # §Copy B6, verbatim.
+    assert reply == (
+        "❌ Key not recognized. Check it and try again.\n"
+        "Just subscribed? Your key can take a minute to activate."
+    )
     api_key, tier = _linked_state(tmp_db, 42)
     assert api_key is None
     assert tier is None
 
 
 def test_handle_link_re_link_same_tier(tmp_db: Database, _valid_starter: KeyCheck) -> None:
-    with patch("algovault_bot.handlers.validate_api_key", return_value=_valid_starter):
-        handle_link(tmp_db, 42, "alice", "en", TEST_KEY)
-        reply = handle_link(tmp_db, 42, "alice", "en", TEST_KEY)
-    assert "already linked" in reply.lower()
-    assert "starter" in reply
+    _link(tmp_db, _valid_starter, _state())
+    reply = _link(tmp_db, _valid_starter, _state(used=1300))
+    assert reply == f"✅ Already signed in — Starter plan\n📊 Quota: 1,300 / 4,321 calls · {RESETS}"
 
 
 def test_handle_link_tier_upgrade(
     tmp_db: Database, _valid_starter: KeyCheck, _valid_pro: KeyCheck
 ) -> None:
-    with patch("algovault_bot.handlers.validate_api_key", return_value=_valid_starter):
-        handle_link(tmp_db, 42, "alice", "en", TEST_KEY)
-    with patch("algovault_bot.handlers.validate_api_key", return_value=_valid_pro):
-        reply = handle_link(tmp_db, 42, "alice", "en", "av_live_NEW")
-    assert "starter → pro" in reply
-    # CH6a: the tier CHANGE is stated; the allowance is not, because the bot has no ladder to
-    # state it from. 15,000 was the retired dict's figure and had been wrong for a long time.
-    assert "draw down your plan allowance" in reply
+    _link(tmp_db, _valid_starter, _state())
+    reply = _link(tmp_db, _valid_pro, _state(used=0, total=98765, tier="pro"), key="av_live_NEW")
+    assert reply == f"✅ Plan updated: Starter → Pro\n📊 Quota: 0 / 98,765 calls · {RESETS}"
     api_key, tier = _linked_state(tmp_db, 42)
     assert api_key == "av_live_NEW"
     assert tier == "pro"
+
+
+# ── R1.3's three fallbacks: read failed · no ceiling · no window yet ──────────
+
+
+@pytest.mark.parametrize("failed", [None, {"_http_status": 404}, {"_http_status": 503}])
+def test_a_failed_read_states_the_plan_size_from_the_ladder(
+    tmp_db: Database, _valid_starter: KeyCheck, failed: dict | None
+) -> None:
+    from algovault_bot.quota import resolve_ladder
+
+    reply = _link(tmp_db, _valid_starter, failed)
+    total = resolve_ladder(tmp_db).starter_monthly_calls
+    assert reply == f"✅ Signed in — Starter plan\n📊 Quota: {total:,} calls / 30 days"
+    # Nothing was observed, so nothing is written into the mirror.
+    assert tmp_db.get_subscriber(42)["plan_state_as_of"] is None
+
+
+def test_a_body_without_an_integer_used_is_a_failed_read_and_writes_nothing(
+    tmp_db: Database, _valid_pro: KeyCheck
+) -> None:
+    from algovault_bot.quota import resolve_ladder
+
+    reply = _link(tmp_db, _valid_pro, {"valid": True, "tier": "pro"})
+    assert reply.endswith(f"📊 Quota: {resolve_ladder(tmp_db).pro_monthly_calls:,} calls / 30 days")
+    assert tmp_db.get_subscriber(42)["plan_state_as_of"] is None
+
+
+def test_no_ceiling_states_usage_only_and_never_unlimited(
+    tmp_db: Database, _valid_starter: KeyCheck
+) -> None:
+    reply = _link(tmp_db, _valid_starter, _state(used=77, total=None))
+    assert reply == "✅ Signed in — Starter plan\n📊 Quota: 77 calls used"
+    assert "unlimited" not in reply.lower()
+
+
+def test_no_window_yet_says_when_the_plan_window_rolls(
+    tmp_db: Database, _valid_starter: KeyCheck
+) -> None:
+    """`period_start` is null until the key's first call — the reset sentence's own fallback."""
+    reply = _link(tmp_db, _valid_starter, _state(used=0, period_start=None))
+    assert reply.endswith("📊 Quota: 0 / 4,321 calls · Resets when your 30-day plan window rolls.")
+
+
+def test_a_tier_the_ladder_cannot_size_carries_no_guessed_line(tmp_db: Database) -> None:
+    enterprise = KeyCheck(status="VALID", tier="enterprise", customer_id="c", reason="ok")
+    reply = _link(tmp_db, enterprise, None)
+    assert reply == "✅ Signed in — Enterprise plan"
 
 
 def test_handle_link_creates_subscriber_implicitly(
     tmp_db: Database, _valid_starter: KeyCheck
 ) -> None:
     # New chat going straight to /start auth_<key> with no prior /start
-    with patch("algovault_bot.handlers.validate_api_key", return_value=_valid_starter):
-        handle_link(tmp_db, 999, "newuser", "en", TEST_KEY)
+    _link(tmp_db, _valid_starter, None, chat_id=999)
     assert tmp_db.get_subscriber(999) is not None
 
 

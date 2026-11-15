@@ -26,7 +26,8 @@ from telegram.ext import (
 from datetime import datetime, timezone
 
 from . import (
-    adoption, asset_universe, batch, keyboards, messages, referral, referral_client, remove_picker, wizard,
+    adoption, asset_universe, batch, keyboards, messages, referral, referral_client, remove_picker,
+    signin, wizard,
 )
 from .messages import STARS_INTEREST_TOAST
 from .admin import handle_stats as admin_handle_stats
@@ -219,6 +220,8 @@ CURATED_COMMANDS: list[BotCommand] = [
     BotCommand("unscanwatch", "Stop a scan digest (tap from your list)"),
     BotCommand("unscanwatchall", "Stop all your scan digests"),
     BotCommand("referral", "Invite friends — they get bonus calls, you earn"),
+    # TG-SIGNIN-W1 R1.1 — a paid subscriber signs this chat in by pasting a key (B1).
+    BotCommand("signin", messages.SIGNIN_COMMAND_DESCRIPTION),
     BotCommand("upgrade", "Plans and pricing — upgrade in two taps"),
     BotCommand("help", "Full command list"),
 ]
@@ -357,19 +360,24 @@ def handle_start(
     )
 
 
-def handle_link(
+def link_with_key(
     db: Database,
     chat_id: int,
     username: str | None,
     lang_code: str | None,
     api_key: str,
-) -> str:
-    """Validate api_key against signal-MCP, then link this chat to it.
+) -> signin.LinkOutcome:
+    """Validate api_key against signal-MCP, then link this chat to it — and say which way it went.
 
     BOT-W2 / D1-C: api_key arrives via the `/start auth_<api_key>` deep-link
     fired from the /welcome page. Bot validates the key via signal-MCP's
     /api/bot/validate-key endpoint (loopback, internal-bypass-gated) and
     stores the linked tier so the C3 quota gate can honor it.
+
+    TG-SIGNIN-W1: also the linker behind 🔑 Sign In (a pasted key). The status rides beside the
+    reply because the sign-in path counts DETERMINED failures toward its attempt limit, and must
+    never count an INDETERMINATE — that is our outage, not the user's attempt. A confirmation
+    carries the live quota line (`signin.plan_quota_line`, R1.3).
 
     NEVER log the api_key value at INFO. Only structured fields.
     """
@@ -387,7 +395,7 @@ def handle_link(
             chat_id,
             check.reason,
         )
-        return messages.link_could_not_verify_message()
+        return signin.LinkOutcome(messages.link_could_not_verify_message(), check.status)
 
     if check.status == "INVALID":
         log.info(
@@ -395,7 +403,7 @@ def handle_link(
             chat_id,
             check.reason,
         )
-        return messages.link_invalid_key_message()
+        return signin.LinkOutcome(messages.link_invalid_key_message(), check.status)
 
     tier = check.tier
     if tier is None:
@@ -403,7 +411,7 @@ def handle_link(
         # requires a tier. REFUSE rather than raise — a guard on a live serving path must
         # never throw into the /start handler.
         log.warning('{"event": "link_valid_without_tier", "chat_id": %d}', chat_id)
-        return messages.link_could_not_verify_message()
+        return signin.LinkOutcome(messages.link_could_not_verify_message(), check.status)
 
     previous_tier, is_new_link = db.link_subscriber(chat_id, api_key, tier)
     log.info(
@@ -415,11 +423,25 @@ def handle_link(
         previous_tier or "null",
     )
 
+    quota = signin.plan_quota_line(db, chat_id, api_key, tier)
     if is_new_link:
-        return messages.link_first_time_message(tier, resolve_ladder(db).free_monthly)
-    if previous_tier != tier:
-        return messages.link_tier_changed_message(previous_tier, tier)
-    return messages.link_already_linked_message(tier)
+        reply = messages.link_first_time_message(tier, quota)
+    elif previous_tier != tier:
+        reply = messages.link_tier_changed_message(previous_tier, tier, quota)
+    else:
+        reply = messages.link_already_linked_message(tier, quota)
+    return signin.LinkOutcome(reply, check.status)
+
+
+def handle_link(
+    db: Database,
+    chat_id: int,
+    username: str | None,
+    lang_code: str | None,
+    api_key: str,
+) -> str:
+    """`link_with_key`'s reply — the `/start auth_<key>` deep link's linker, unchanged in shape."""
+    return link_with_key(db, chat_id, username, lang_code, api_key).reply
 
 
 def handle_help(db: Database, chat_id: int, username: str | None, lang_code: str | None) -> str:
@@ -1424,6 +1446,18 @@ def register_handlers(app: Application, db: Database) -> None:
             log.exception('{"event": "picker_tier_read_failed", "chat_id": %d}', chat_id)
             return None
 
+    def _is_signed_in(chat_id: int) -> bool:
+        """Whether this chat holds a linked key — `/start` shows 🔑 Sign In only when it does not.
+
+        Fail-soft toward SHOWING the button: a read error returns False, and the worst case is a
+        signed-in chat seeing a button it does not need."""
+        try:
+            row = db.get_subscriber(chat_id)
+        except Exception:
+            log.exception('{"event": "signin_state_read_failed", "chat_id": %d}', chat_id)
+            return False
+        return bool(row is not None and row["linked_api_key"])
+
     async def _start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
             return
@@ -1448,9 +1482,23 @@ def register_handlers(app: Application, db: Database) -> None:
                 chat_id,
                 len(api_key),
             )
+            # TG-SIGNIN-W1 R1.2 — the deep link carries a key too, so it gets sign-in's (a) and
+            # (b): a group is refused and never linked (a key typed where a group reads it), and
+            # the message holding the key is deleted — never blocking — before the existing path.
+            if signin.is_group(update.effective_chat):
+                log.info('{"event": "signin_refused_group", "chat_id": %d}', chat_id)
+                await signin.refuse_in_group(update.message)
+                return
+            await signin.try_delete(update.message)
             reply = handle_link(db, chat_id, username, lang, api_key)
             # Link-confirmation replies are plain text.
             await update.message.reply_text(reply, disable_web_page_preview=True)
+        elif args and args[0] == signin.START_PAYLOAD:
+            # TG-SIGNIN-W1 R1.2 — `/start signin`, the target of B8's "Open private chat". The
+            # prompt's ForceReply must stay the LAST message, so nothing follows it here (the
+            # first-watch nudge below would take the reply field).
+            await signin.send_prompt(update.message, update.effective_chat)
+            return
         elif args and isinstance(args[0], str) and args[0].startswith(_REF_PREFIX):
             # TG-REFERRAL-W1: ?start=ref_<CODE> — record the referral + grant the
             # referee bonus, then onboard. The engine enforces one-grant-per-tg +
@@ -1465,9 +1513,10 @@ def register_handlers(app: Application, db: Database) -> None:
             # GROWTH-TG-PLAN-PICKER-W1 R4: ⬆️ Upgrade is a callback (`mnu:upgrade`) now, so the
             # menu is static and the acquisition source is threaded at the CALLBACK instead —
             # which is where the chat_id is, and where the picker's four URLs are actually built.
+            # TG-SIGNIN-W1 R1.1: 🔑 Sign In rides the menu for a chat that is not signed in.
             await update.message.reply_text(
                 reply, disable_web_page_preview=True,
-                reply_markup=keyboards.main_menu_kb(),
+                reply_markup=keyboards.main_menu_kb(signin=not _is_signed_in(chat_id)),
             )
         # TG-WATCH-ADOPTION-BROADCAST-W1 (R1): fire the one-time first-watch
         # nudge for a 0-engagement sub right after /start. Gated by the go-live
@@ -1543,13 +1592,14 @@ def register_handlers(app: Application, db: Database) -> None:
         # TG-SCANWATCH-TF-CADENCE-W1 (B): the Upgrade CTA is an inline button, not a raw URL in
         # the body. GROWTH-TG-PLAN-PICKER-W1 R4: that one button became the four-SKU picker, and
         # a LINKED payer sees only what is actually above them (`_picker_above_tier`).
+        # TG-SIGNIN-W1 R1.1: the 🔑 Sign In row sits above the picker, which is passed unchanged.
         await update.message.reply_text(
             reply, disable_web_page_preview=True,
-            reply_markup=keyboards.plan_picker_kb(
+            reply_markup=keyboards.with_signin_row(keyboards.plan_picker_kb(
                 resolve_ladder(db), "help_message",
                 _acquisition_source_or_none(chat_id),
                 above_tier=_picker_above_tier(chat_id),
-            ),
+            )),
         )
 
     async def _send_referral_card(message: Message, code_data: dict, lang: str | None) -> None:
@@ -1630,11 +1680,13 @@ def register_handlers(app: Application, db: Database) -> None:
             text = handle_list(db, cid, un, lg)
         elif action == "help":
             text = handle_help(db, cid, un, lg)
-            markup = keyboards.plan_picker_kb(
+            # TG-SIGNIN-W1 R1.1: the same /help surface as the typed command, so the same
+            # 🔑 Sign In row — two routes to one help text must not disagree about its buttons.
+            markup = keyboards.with_signin_row(keyboards.plan_picker_kb(
                 resolve_ladder(db), "help_message",
                 _acquisition_source_or_none(cid),
                 above_tier=_picker_above_tier(cid),
-            )
+            ))
         elif action == "funding":
             text = handle_funding(db, cid, un, lg, [])
         elif action == "regime":
@@ -2003,6 +2055,10 @@ def register_handlers(app: Application, db: Database) -> None:
 
     app.add_handler(CommandHandler("start", _start))
     app.add_handler(CommandHandler("help", _help))
+    # TG-SIGNIN-W1 R1.2 — /signin, the 🔑 Sign In button and a pasted key. The pasted-key handler
+    # registers in group -1 (see `signin.build_handlers`), so it sees a key before the wizards do.
+    for _handler, _group in signin.build_handlers(db, link=link_with_key):
+        app.add_handler(_handler, group=_group)
     # GROWTH-TG-PLAN-PICKER-W1 R4 — the plan picker as a command.
     app.add_handler(CommandHandler("upgrade", _upgrade))
     # GROWTH-TG-STARS-DEMAND-PROBE-W1 R3 — the demand probe. Its OWN handler and its own
