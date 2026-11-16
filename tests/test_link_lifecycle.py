@@ -311,6 +311,34 @@ def test_a_stale_streak_cannot_survive_an_unlink_into_the_NEXT_link(db: Database
     assert r["link_invalid_streak"] == 0 and r["link_invalid_since"] is None
 
 
+def test_a_stale_streak_cannot_survive_a_RELINK_to_a_new_key_either(db: Database) -> None:
+    """TG-SIGNIN-W1-R2 review 1 finding 2. A streak describes the key it measured. A chat one
+    observation from teardown that re-subscribes and signs in with its NEW key — no unlink in
+    between — must not hand the old key's streak to the new one. The notice stamp is not the
+    link's to clear."""
+    _age_the_streak(db, 3, hours=80.0, observations=MIN_INVALID_OBSERVATIONS - 1)
+    db.mark_link_downgrade_notified(3)
+    stamp = _row(db, 3)["link_downgrade_notice_at"]
+    assert stamp is not None
+
+    db.link_subscriber(3, "av_live_brandnew", "pro")
+    r = _row(db, 3)
+    assert (r["linked_api_key"], r["linked_tier"]) == ("av_live_brandnew", "pro")
+    assert r["link_invalid_streak"] == 0 and r["link_invalid_since"] is None
+    assert r["link_downgrade_notice_at"] == stamp
+
+
+def test_a_relink_to_the_SAME_key_keeps_its_streak(db: Database) -> None:
+    """Linking the same key again says nothing about that key, so its record goes on."""
+    _age_the_streak(db, 3, hours=80.0, observations=MIN_INVALID_OBSERVATIONS - 1)
+    before = _row(db, 3)
+
+    db.link_subscriber(3, "av_live_deadkey", "starter")
+    r = _row(db, 3)
+    assert r["link_invalid_streak"] == MIN_INVALID_OBSERVATIONS - 1
+    assert r["link_invalid_since"] == before["link_invalid_since"]
+
+
 # ── the cohort-corroboration guard (the 404 ambiguity containment) ─────────────
 
 

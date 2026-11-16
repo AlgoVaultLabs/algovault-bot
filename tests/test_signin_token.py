@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -33,14 +33,17 @@ from telegram.ext import (
     ConversationHandler,
 )
 
-from algovault_bot import adoption, messages, signin, signin_token, wizard
+from algovault_bot import adoption, entitlement_drain, messages, signin, signin_token, wizard
 from algovault_bot.db import Database
+from algovault_bot.entitlement_drain import LINK_INVALID_GRACE, MIN_INVALID_OBSERVATIONS
 from algovault_bot.handlers import is_valid_start_payload, parse_start_payload, register_handlers
+from algovault_bot.link_validator import KeyCheck
 from algovault_bot.quota import resolve_ladder
 
 TOKEN = "tgl_3f9a0c7e5b1d2468ace0bd13579f2a6c"
 LIVE_KEY = "av_live_" + "0123456789abcdef01234567"
 OLD_KEY = "av_live_" + "fedcba9876543210fedcba98"
+PEER_KEY = "av_live_" + "a1b2c3d4e5f6a7b8c9d0e1f2"
 EMAIL = "j***@example.com"
 BYPASS = "test-bypass-key"
 PRIVATE, GROUP, SUPERGROUP = "private", "group", "supergroup"
@@ -439,10 +442,20 @@ def test_INDETERMINATE_answers_the_retry_text_and_links_nothing(tmp_db: Database
 
 
 # ── (a) — a group burns the token, links nothing, answers B8 ──────────────
+#
+# Every group below gets its `subscribers` row FIRST. `link_subscriber` is a bare UPDATE, so a
+# link written for a chat with no row lands nowhere and "never links" could not fail (review 1,
+# finding 1). In production any group that ever ran /start has a row — handle_start upserts it.
+
+
+def _seed_group(db: Database, chat_id: int) -> None:
+    db.upsert_subscriber(chat_id, None, None)
+    assert db.get_subscriber(chat_id) is not None, "the row a link would land in"
 
 
 @pytest.mark.parametrize("chat_type", [GROUP, SUPERGROUP])
 def test_a_group_burns_the_token_and_never_links(tmp_db: Database, chat_type: str) -> None:
+    _seed_group(tmp_db, -42)
     msg = _Msg(f"/start {TOKEN}", chat_id=-42, chat_type=chat_type)
     seen: dict[str, Any] = {}
 
@@ -465,6 +478,7 @@ def test_a_group_burns_the_token_and_never_links(tmp_db: Database, chat_type: st
 
 
 def test_a_group_whose_burn_fails_is_still_refused(tmp_db: Database) -> None:
+    _seed_group(tmp_db, -43)
     msg = _Msg(f"/start {TOKEN}", chat_id=-43, chat_type=GROUP, delete_fails=True)
     t = _tap(tmp_db, msg, result=UNKNOWN)
     assert t.redeem.call_count == 1
@@ -561,6 +575,64 @@ def test_a_failure_inside_the_link_ends_the_update(
     assert all(TOKEN not in line and LIVE_KEY not in line for line in rendered)
 
 
+# ── review 1 finding 2 — a sign-in with a NEW key starts a new lapse record ─
+#
+# The token arm links a key in its first minute, by design (R1.3: never validate-key), and the
+# drain's next validate-key can read that key as a determined INVALID through Stripe's search
+# lag. A streak describes the key it measured: if the OLD key's counters survived the link, that
+# one INVALID would tear the new paid link down and send the downgrade notice.
+
+
+def _drain_once(db: Database, checks: dict[str, KeyCheck]) -> tuple[dict[str, int], Any]:
+    """One entitlement-drain pass, the validator scripted per API key. Hermetic: no network."""
+    with patch.object(entitlement_drain, "validate_api_key", side_effect=lambda k: checks[k]), \
+         patch.object(entitlement_drain, "read_state", return_value=None), \
+         patch.object(entitlement_drain, "consume", return_value=None), \
+         patch.object(entitlement_drain, "fetch_ladder", return_value=None), \
+         patch.object(entitlement_drain, "_send_downgrade_notice", return_value=True) as notice:
+        counts = entitlement_drain.drain_entitlement_debits(db.path)
+    return counts, notice
+
+
+def test_a_token_sign_in_with_a_new_key_starts_a_new_lapse_record(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(entitlement_drain.WALL_FOLLOWUPS_FLAG, raising=False)
+    # Chat 42 held a cancelled key ONE observation from teardown: 23 of 24, past the 72 h grace.
+    tmp_db.upsert_subscriber(42, "tester", "en")
+    tmp_db.link_subscriber(42, OLD_KEY, "starter")
+    since = (datetime.now(timezone.utc) - LINK_INVALID_GRACE - timedelta(hours=8)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    with tmp_db._cursor() as cur:
+        cur.execute(
+            "UPDATE subscribers SET link_invalid_streak = ?, link_invalid_since = ? "
+            "WHERE chat_id = 42",
+            (MIN_INVALID_OBSERVATIONS - 1, since),
+        )
+    # A peer that validates in the same pass, so the INVALID below is corroborated.
+    tmp_db.upsert_subscriber(43, "peer", "en")
+    tmp_db.link_subscriber(43, PEER_KEY, "starter")
+
+    msg = _Msg(f"/start {TOKEN}")
+    _tap(tmp_db, msg)  # the re-subscription's NEW key
+    assert _texts(msg) == [B10]
+    row = tmp_db.get_subscriber(42)
+    assert row["linked_api_key"] == LIVE_KEY
+    assert (row["link_invalid_streak"], row["link_invalid_since"]) == (0, None), \
+        "the old key's lapse record did not carry over to the new key"
+
+    invalid = KeyCheck(status="INVALID", tier=None, customer_id=None,
+                       reason="no_active_subscription")
+    valid = KeyCheck(status="VALID", tier="starter", customer_id="cus_peer", reason="ok")
+    counts, notice = _drain_once(tmp_db, {LIVE_KEY: invalid, PEER_KEY: valid})
+    assert counts["key_invalid"] == 1, "the first-minute INVALID was observed, corroborated"
+    assert counts["downgraded"] == 0
+    assert not notice.called, "no downgrade notice"
+    row = tmp_db.get_subscriber(42)
+    assert (row["linked_api_key"], row["link_invalid_streak"]) == (LIVE_KEY, 1)
+
+
 # ── never log the token or the key; no message carries either ─────────────
 
 
@@ -578,8 +650,10 @@ def test_no_log_line_or_message_carries_the_token_or_the_key(
     _tap(tmp_db, msgs[-1], result=NOT_REDEEMABLE)
     msgs.append(_Msg(f"/start {TOKEN}", chat_id=84))
     _tap(tmp_db, msgs[-1], result=UNKNOWN)
+    _seed_group(tmp_db, -85)
     msgs.append(_Msg(f"/start {TOKEN}", chat_id=-85, chat_type=GROUP))
     _tap(tmp_db, msgs[-1])
+    assert _linked(tmp_db, -85) == (None, None), "the group's burned key is dropped"
     assert caplog.records, "the arms log their events"
     rendered = [caplog.handler.format(r) for r in caplog.records]
     for secret in (TOKEN, LIVE_KEY, EMAIL):

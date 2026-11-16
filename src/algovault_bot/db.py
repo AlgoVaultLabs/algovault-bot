@@ -1513,6 +1513,16 @@ class Database:
         - ``is_new_link`` = True iff this chat had no prior `linked_api_key`.
           Used by the handler to decide whether to send a "Linked!" DM (new)
           vs a "Tier updated" DM (re-link from upgrade) — C3 will use this.
+
+        TG-SIGNIN-W1-R2 (review 1, finding 2): a link to a DIFFERENT key starts a new lapse
+        record — `link_invalid_streak` and `link_invalid_since` are zeroed in the same
+        statement, because a streak describes the key it measured (`unlink_subscriber` zeroes
+        them for the same reason). Without this, a chat one observation from teardown that
+        re-subscribed and signed in with its new key handed the old key's streak to the new
+        one, and the drain's next INVALID — a key in its first minute can read INVALID
+        through Stripe's search lag — tore the new paid link down. Linking the SAME key again
+        says nothing about it, so its counters are kept. `link_downgrade_notice_at` is not
+        touched. SET reads the row as it was, so the key comparison sees the OLD key.
         """
         with self._cursor() as cur:
             cur.execute(
@@ -1525,12 +1535,16 @@ class Database:
             cur.execute(
                 """
                 UPDATE subscribers
-                SET linked_api_key = ?,
+                SET link_invalid_streak = CASE WHEN linked_api_key IS ?
+                                               THEN link_invalid_streak ELSE 0 END,
+                    link_invalid_since  = CASE WHEN linked_api_key IS ?
+                                               THEN link_invalid_since ELSE NULL END,
+                    linked_api_key = ?,
                     linked_tier    = ?,
                     linked_at      = datetime('now')
                 WHERE chat_id = ?
                 """,
-                (api_key, tier, chat_id),
+                (api_key, api_key, api_key, tier, chat_id),
             )
         return previous_tier, is_new_link
 
