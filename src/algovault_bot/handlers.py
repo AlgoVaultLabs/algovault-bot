@@ -9,6 +9,7 @@ a temp SQLite, no Telegram sockets in the loop.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from typing import Sequence
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -27,7 +29,7 @@ from datetime import datetime, timezone
 
 from . import (
     adoption, asset_universe, batch, keyboards, messages, referral, referral_client, remove_picker,
-    signin, wizard,
+    signin, signin_token, wizard,
 )
 from .messages import STARS_INTEREST_TOAST
 from .admin import handle_stats as admin_handle_stats
@@ -57,6 +59,7 @@ from .notices import MoneyNotice, compose_pull_refusal
 from .reply import send_reply
 from .quota import (
     consume_quota,
+    effective_tier,
     get_quota_state,
     picker_above_tier,
     record_call_delivered,
@@ -186,16 +189,19 @@ def parse_start_payload(payload: str) -> tuple[str, str | None]:
         ref_<CODE>                 -> ("ref_<CODE>", None)
         ref_<CODE>-src_<channel>   -> ("ref_<CODE>", "<channel>")
         auth_<key>                 -> ("auth_<key>", None)
+        tgl_<token>                -> ("tgl_<token>", None)
         <anything else>            -> (<payload>,    None)
 
     ``auth_`` is deliberately NEVER composed: an API key's charset belongs to the
     key issuer, not to us, so splitting one on '-' could corrupt a live linking
     flow. Auth is a linking path, not an acquisition path — it has nothing to tag.
+    TG-SIGNIN-W1-R2: a ``tgl_`` sign-in token is the same kind of payload and is kept
+    whole the same way — only the exact token shape is ever redeemed (`_start`).
 
     Pure function, no I/O — the whole grammar is unit-testable without a bot. The
     returned source is RAW; default-deny normalisation is db.normalize_acquisition_source.
     """
-    if not payload or payload.startswith(_AUTH_PREFIX):
+    if not payload or payload.startswith((_AUTH_PREFIX, signin_token.TOKEN_PREFIX)):
         return payload, None
     head, sep, tail = payload.partition(_COMPOSITE_SEP)
     if sep and tail.startswith(_SRC_PREFIX):
@@ -1458,12 +1464,108 @@ def register_handlers(app: Application, db: Database) -> None:
             return False
         return bool(row is not None and row["linked_api_key"])
 
+    async def _start_token(
+        update: Update, chat_id: int, username: str | None, lang: str | None, token: str
+    ) -> bool:
+        """TG-SIGNIN-W1-R2 CH1 — `/start tgl_<token>`, from the after-payment page's Open Telegram
+        button: sign THIS chat in with the paid key the one-time token stands for.
+
+        (a) A group or supergroup BURNS the token — redeemed, the answer dropped, nothing linked —
+            then gets B8: a token readable by a whole group is spent before anyone can use it.
+        (b) Otherwise the `/start` message is deleted (never blocking), the chat is recorded
+            (`upsert_subscriber` — before the redeem, as `link_with_key` records it before it
+            validates, so a database failure here leaves the token unspent) and the token redeemed:
+              OK            -> the linker's own steps — `link_subscriber`, the quota line — then
+                               B10. Never validate-key: its Stripe search can miss a key in its
+                               first minute, and this key arrives in it.
+              INVALID       -> a chat already signed in gets B3 (a second tap on the same button);
+                               any other chat gets B2, whose ForceReply must stay the last message.
+              INDETERMINATE -> the existing retry text; the route left the token redeemable.
+
+        The attempt limit (`signin.LIMITER`) is not consulted: a token carries 128 random bits and
+        an unknown one costs one indexed lookup. Returns whether `/start` goes on to the
+        first-watch nudge — False after B8 and B2, as on the `auth_` group and prompt paths.
+
+        🛑 NEVER LOG THE TOKEN OR THE KEY. Events carry the chat id and the redeem status only.
+        Once the token is taken a failure ends the update here — logged with the chat id only,
+        then `ApplicationHandlerStop`, so no later handler can see the payload, let alone echo it
+        (the same guard as `signin.on_text`, review 1 finding 2).
+        """
+        message, chat = update.message, update.effective_chat
+        if message is None:
+            return False
+        try:
+            if signin.is_group(chat):  # (a)
+                burned = await asyncio.to_thread(signin_token.redeem, token)
+                log.info(
+                    '{"event": "signin_token_burned_in_group", "chat_id": %d, "status": "%s"}',
+                    chat_id,
+                    burned.status,
+                )
+                await signin.refuse_in_group(message)
+                return False
+            await signin.try_delete(message)  # (b)
+            db.upsert_subscriber(chat_id, username, lang)
+            got = await asyncio.to_thread(signin_token.redeem, token)
+            log.info(
+                '{"event": "signin_token_redeemed", "chat_id": %d, "status": "%s", '
+                '"reason": "%s"}',
+                chat_id,
+                got.status,
+                got.reason,
+            )
+            if got.status == "OK" and got.api_key and got.tier and got.email_masked:
+                previous_tier, is_new_link = db.link_subscriber(chat_id, got.api_key, got.tier)
+                log.info(
+                    '{"event": "link_ok", "chat_id": %d, "tier": "%s", "is_new_link": %s, '
+                    '"previous_tier": "%s", "source": "token"}',
+                    chat_id,
+                    got.tier,
+                    "true" if is_new_link else "false",
+                    previous_tier or "null",
+                )
+                quota_line = signin.plan_quota_line(db, chat_id, got.api_key, got.tier)
+                await message.reply_text(
+                    messages.link_signed_in_message(got.tier, got.email_masked, quota_line),
+                    disable_web_page_preview=True,
+                    do_quote=False,
+                )
+                return True
+            if got.status == "INVALID":
+                row = db.get_subscriber(chat_id)
+                if row is not None and row["linked_api_key"]:
+                    quota_line = signin.plan_quota_line(
+                        db, chat_id, row["linked_api_key"], effective_tier(row).tier or ""
+                    )
+                    # The label projects from the ONE tier derivation, after the read above
+                    # refreshed the mirror.
+                    tier = effective_tier(db.get_subscriber(chat_id)).tier
+                    if tier:
+                        await message.reply_text(
+                            messages.link_already_linked_message(tier, quota_line),
+                            disable_web_page_preview=True,
+                            do_quote=False,
+                        )
+                        return True
+                await signin.send_prompt(message, chat)
+                return False
+            await message.reply_text(
+                messages.link_could_not_verify_message(),
+                disable_web_page_preview=True,
+                do_quote=False,
+            )
+            return True
+        except Exception:  # noqa: BLE001 — a taken token must never reach another handler
+            log.exception('{"event": "signin_token_failed", "chat_id": %d}', chat_id)
+            raise ApplicationHandlerStop from None
+
     async def _start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
             return
         chat_id, username, lang = _user_meta(update)
         # BOT-W2: detect deep-link param `/start auth_<api_key>`.
-        # NEVER log args[0] value at INFO — it may carry the api_key.
+        # NEVER log args[0] value at INFO — it may carry the api_key, or (TG-SIGNIN-W1-R2) a
+        # one-time sign-in token.
         args = ctx.args or []
         # GROWTH-TG-CHANNEL-ACQUISITION-W1 (CH1): peel any `-src_<channel>` suffix
         # BEFORE dispatch, so `payload` below is byte-identical to what the auth_ /
@@ -1493,6 +1595,11 @@ def register_handlers(app: Application, db: Database) -> None:
             reply = handle_link(db, chat_id, username, lang, api_key)
             # Link-confirmation replies are plain text.
             await update.message.reply_text(reply, disable_web_page_preview=True)
+        elif args and isinstance(args[0], str) and signin_token.TOKEN_RE.fullmatch(args[0]):
+            # TG-SIGNIN-W1-R2 CH1 — the after-payment page's Open Telegram button. Only this exact
+            # shape is redeemed; any other `tgl_` text falls through to the plain welcome.
+            if not await _start_token(update, chat_id, username, lang, args[0]):
+                return
         elif args and args[0] == signin.START_PAYLOAD:
             # TG-SIGNIN-W1 R1.2 — `/start signin`, the target of B8's "Open private chat". The
             # prompt's ForceReply must stay the LAST message, so nothing follows it here (the

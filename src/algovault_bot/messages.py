@@ -714,10 +714,10 @@ def symbol_unknown_message(coin: str, exchange: str) -> str:
 
 # ── TG-SIGNIN-W1 — 🔑 Sign In (§Copy B, verbatim; approved by Mr.1 2026-11-15) ───────────────
 #
-# Every sign-in confirmation — a pasted key, the `/start auth_` deep link, and (CH3) the automatic
-# sign-in after a Telegram checkout — renders through the functions below and ONE quota line. The
-# plan figures in that line come from the server's plan mirror (`db.update_plan_mirror`), never
-# from this module: it states only what it was handed.
+# Every sign-in confirmation — a pasted key, the `/start auth_` deep link, and (TG-SIGNIN-W1-R2) the
+# one-tap sign-in from the after-payment page's Open Telegram button — renders through the
+# functions below and ONE quota line. The plan figures in that line come from the server's plan
+# mirror (`db.update_plan_mirror`), never from this module: it states only what it was handed.
 
 #: B1 — the `/signin` command description (the `/` menu and Menu button).
 SIGNIN_COMMAND_DESCRIPTION: Final = "🔑 Sign in with your API key"
@@ -782,6 +782,14 @@ def link_tier_changed_message(prev_tier: str | None, new_tier: str, quota: str |
 def link_already_linked_message(tier: str, quota: str | None) -> str:
     """B3 — the same plan, signed in again."""
     return _with_quota(f"✅ Already signed in — {tier.capitalize()} plan", quota)
+
+
+def link_signed_in_message(tier: str, email_masked: str, quota: str | None) -> str:
+    """B10 — a chat signed in by the one-time token on the after-payment page (TG-SIGNIN-W1-R2).
+
+    `email_masked` is the route's own masking of the buyer's email (`maskEmail`), shown so the
+    buyer can see whose plan this chat now draws on."""
+    return _with_quota(f"✅ You're signed in — {tier.capitalize()} plan ({email_masked})", quota)
 
 
 def link_invalid_key_message() -> str:
