@@ -1,8 +1,8 @@
 """TG-REGIME-15M-W1 CH1 — get_market_regime's timeframes: ONE mapping, fed by /capabilities.
 
-The bot used to hard-code the regime timeframes twice (``handlers.REGIME_TFS`` and an inline
-tuple in ``alert_engine.process_one_row``), so a 15m /regime or regime watch read 1h and never
-said so. Both call sites now ask :func:`resolve_regime_tf`, which reads the set the MCP SERVES —
+The bot used to hard-code the regime timeframes twice (a module tuple in ``handlers`` and an
+inline one in ``alert_engine.process_one_row``), so a 15m /regime or regime watch read 1h and
+never said so. Both call sites now ask :func:`resolve_regime_tf`, which reads the set the MCP SERVES —
 ``GET /capabilities`` ``tools[].timeframes`` for get_market_regime (REGIME-15M-SERVE-W1) — and
 picks the finest served timeframe at or above the asked one.
 
@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 # code made, frozen for the one-time backfill) and must not be merged with this one.
 FALLBACK_REGIME_TIMEFRAMES: Final[tuple[str, ...]] = ("1h", "4h", "1d")
 
-_REGIME_TFS_TTL = 300.0
+_REGIME_TIMEFRAMES_TTL = 300.0
 _regime_tfs_cache: tuple[float, tuple[str, ...]] | None = None
 
 
@@ -58,10 +58,10 @@ def derive_regime_timeframes(caps: dict[str, Any]) -> tuple[str, ...] | None:
 
 
 def regime_timeframes(*, force: bool = False) -> tuple[str, ...]:
-    """The served set, cached for ``_REGIME_TFS_TTL`` seconds. Never empty."""
+    """The served set, cached for ``_REGIME_TIMEFRAMES_TTL`` seconds. Never empty."""
     global _regime_tfs_cache
     now = time.monotonic()
-    if not force and _regime_tfs_cache and now - _regime_tfs_cache[0] < _REGIME_TFS_TTL:
+    if not force and _regime_tfs_cache and now - _regime_tfs_cache[0] < _REGIME_TIMEFRAMES_TTL:
         return _regime_tfs_cache[1]
     served = derive_regime_timeframes(fetch_capabilities())
     if served is None:

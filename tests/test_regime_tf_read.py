@@ -168,7 +168,7 @@ def test_cache_follows_the_rank_lenses_ttl_pattern(monkeypatch: pytest.MonkeyPat
     assert len(calls) == 1
     assert rtf.regime_timeframes(force=True) == SERVED_4
     assert len(calls) == 2
-    monkeypatch.setattr(rtf, "_REGIME_TFS_TTL", 0.0)
+    monkeypatch.setattr(rtf, "_REGIME_TIMEFRAMES_TTL", 0.0)
     rtf.regime_timeframes()
     assert len(calls) == 3
 
