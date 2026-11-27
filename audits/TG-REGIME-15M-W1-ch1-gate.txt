@@ -1,0 +1,32 @@
+# TG-REGIME-15M-W1 CH1 gate — algovault-bot, at a6ee0f3 (CH1 017c8f1 + a6ee0f3), BASE 4237f72
+# Written 2026-11-27T13:57Z from real output (executor). Evidence lines start with '#'; tokens are KEY=VALUE.
+# Worktree /Users/tank/code/.worktrees/algovault-bot/tg-regime-15m-w1 (branch worktree-tg-regime-15m-w1).
+#
+# LINT — bash scripts/lint.sh -> ruff "All checks passed!"; mypy "Success: no issues found in 44 source files"; exit 0
+LINT=PASS
+#
+# CH1 TESTS — .venv/bin/pytest -q tests/test_regime_tf_read.py tests/test_on_demand_commands.py
+#   tests/test_allowance_copy_materiality.py tests/test_capabilities_parity.py tests/test_capabilities_derive.py
+#   -> 68 passed
+#   derive (duration order, absent/empty -> None, unknown strings dropped) · tiers (live; snapshot when live is
+#   down; 1h/4h/1d with exactly one regime_tfs_fallback line per refresh; a live server WITHOUT the field reads
+#   the fallback, not the snapshot) · TTL cache · the full TIMEFRAMES table against {15m,1h,4h,1d} and
+#   {1h,4h,1d} · C5/C6 verbatim, and rendered from a synthetic 5-element set · C7 on reply and alert iff
+#   read != asked · committed snapshot serves 15m · test_capabilities_parity still green ·
+#   test_on_demand_commands 5m -> 15m (flipped) · help golden line 40 = C6.
+#   Seen red first: with the four pre-fix files restored (alert_engine.py, handlers.py, messages.py,
+#   capabilities-fallback.json) 11 of these tests failed at assertion level; the module-level tests failed
+#   at import (regime_timeframes.py absent).
+CH1_TESTS=PASS
+#
+# GREP LEG — spec form `git grep ... origin/main..HEAD -- src` is not valid git (git grep takes a tree:
+#   "fatal: unable to resolve revision: origin/main..HEAD"); run on the HEAD tree instead:
+#   git grep -n -E '\("1h", "4h", "1d"\)|REGIME_TFS' HEAD -- src      (45 tracked files under src/)
+#   HEAD:src/algovault_bot/regime_timeframes.py:37:FALLBACK_REGIME_TIMEFRAMES: Final[tuple[str, ...]] = ("1h", "4h", "1d")
+#   HEAD:src/algovault_bot/scan_digest.py:28:VALID_CADENCES: tuple[str, ...] = ("1h", "4h", "1d")
+#   The second hit is the scan-digest CADENCE set (G2: out of scope, byte-identical), not a regime timeframe.
+#   Hits other than those two: 0. Both regime call sites read the one mapping:
+#   alert_engine.py:488 and handlers.py:712 `resolve_regime_tf(...)`.
+GREP_LEG=PASS
+#
+CH1_GREEN
