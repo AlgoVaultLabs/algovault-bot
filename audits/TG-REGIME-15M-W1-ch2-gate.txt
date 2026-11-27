@@ -1,0 +1,37 @@
+# TG-REGIME-15M-W1 CH2 gate — algovault-bot, at 5d1d588 (CH2), on CH1 57e199d, BASE 4237f72
+# Written 2026-11-27T14:01Z from real output (executor). Evidence lines start with '#'; tokens are KEY=VALUE.
+# Worktree /Users/tank/code/.worktrees/algovault-bot/tg-regime-15m-w1 (branch worktree-tg-regime-15m-w1).
+#
+# LINT — bash scripts/lint.sh -> ruff "All checks passed!"; mypy "Success: no issues found in 44 source files"; exit 0
+LINT=PASS
+#
+# CH2 TESTS — .venv/bin/pytest -q tests/test_regime_tf_read.py tests/test_db.py tests/test_fetch_retry_bucket.py
+#   tests/test_regime_quota_metering.py tests/test_alert_engine.py -> 81 passed
+#   db (6): fresh CREATE TABLE carries regime_tf_read TEXT + regime_bar_epoch INTEGER; a pre-wave DB (today's
+#     schema minus both columns) is migrated and backfilled with the OLD read on every regime/both row (15m, 5m,
+#     30m, 2h, 12h -> 1h; 1h/4h/1d -> themselves; calls -> NULL) with exactly one watchlists_regime_read_backfill
+#     line; a twice-migrated DB (Database() x3 + the function called directly) re-backfills and overwrites
+#     nothing, one log line in all; list_due_watches carries both columns; update_watch_after_fetch and
+#     record_fetch_failure write the read when given, keep it when None, clear regime_pending on a re-baseline.
+#   alert engine (13): a 5m watch read at 15m, polled 3x inside one 15m bar, adds 1 (not 3); a new regime alerts
+#     only on the second 15m bar (title "BTC 5m", C7 under it); the cutover tick for 15m/5m/3m (1h -> 15m),
+#     2h (-> 4h), 8h/12h (-> 1d) sends nothing, charges nothing, re-baselines last seen/verdict/streak 1/read/
+#     bar, clears regime_pending, logs {"event":"regime_rebaseline","from":"1h","to":<read>}, and the next bar of
+#     that regime is not a shift; a failed read leaves the stored read and re-baselines on the next good tick;
+#     an UNCHANGED read (1h regime, 4h both, 1d regime, a new 1h both row with no stored read) sends exactly
+#     origin/main's alerts, byte for byte, over a 13-bar regime script, with no re-baseline line.
+#   Seen red first: before the db.py/alert_engine.py change all 19 failed ("no such column: regime_tf_read",
+#     and the missing columns/kwargs).
+CH2_TESTS=PASS
+#
+# MUTATION — alert_engine.py sha16 7b3555807ccf0137 before:
+#   M1 remove the bar comparison (`already_counted_this_bar = row.fetch_fail_streak > 0`):
+#      test_a_5m_watch_polled_three_times_in_one_15m_bar_adds_at_most_one, test_a_new_regime_alerts_only_on_the_
+#      second_15m_bar -> 2 failed, 57 passed (tests/test_regime_tf_read.py + test_fetch_retry_bucket.py +
+#      test_regime_quota_metering.py)
+#   M2 remove the re-baseline branch (`if False:`): test_the_cutover_tick_rebaselines_silently x6 +
+#      test_a_failed_read_defers_the_cutover_to_the_next_good_tick -> 7 failed, 52 passed
+#   Restored: alert_engine.py sha16 7b3555807ccf0137 (== committed); 59 passed.
+MUTATION=RED_CAUGHT
+#
+CH2_GREEN
