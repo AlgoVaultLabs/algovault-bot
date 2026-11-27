@@ -486,8 +486,8 @@ async def process_one_row(
 ) -> dict[str, Any]:
     """Process a single watchlist row. Returns a structured-log dict for journal.
 
-    `now_epoch` places the regime read in its bar (TG-REGIME-15M-W1 CH2); None reads the clock
-    when the read returns, which is what `run_cycle` uses."""
+    `now_epoch` is the instant whose dispatch bucket places the regime read in its bar
+    (TG-REGIME-15M-W1 CH2); None reads the clock when the read returns, as `run_cycle` does."""
     fetched: dict[str, Any] = {"regime": "skip", "trade_call": "skip"}
     # Set by either lane's `except McpError`. Decides whether this tick SERVICED the bucket.
     mcp_failed = False
@@ -513,9 +513,18 @@ async def process_one_row(
             confidence = _maybe_int(regime_result.get("confidence"))
             fetched["regime"] = "ok"
             # TG-REGIME-15M-W1 CH2 — the bar this read counts: the READ timeframe's bar holding
-            # `now`. The response carries no bar time (its `timestamp` is the request instant).
+            # the DISPATCH BUCKET this tick services (review 1 F1), never the wall clock's. The
+            # dispatcher services bucket N 75% in plus grace plus jitter (a 15m bucket at 790 or
+            # 850 s), so a +60 s retry or a one-tick deferral lands in the next wall-clock bar
+            # while still servicing N; the bucket is the schedule's own record of which bar this
+            # is. The response carries no bar time (its `timestamp` is the request instant).
             bar_s = TF_SECONDS[regime_tf]
-            bar_epoch = (int(time.time()) if now_epoch is None else now_epoch) // bar_s * bar_s
+            bucket = target_epoch(
+                row.timeframe,
+                int(time.time()) if now_epoch is None else now_epoch,
+                row.chat_id, row.coin, row.exchange,
+            )
+            bar_epoch = bucket // bar_s * bar_s
             if current_regime:
                 regime_tf_read, regime_bar_epoch = regime_tf, bar_epoch
 
@@ -543,10 +552,16 @@ async def process_one_row(
                 #
                 # TG-REGIME-15M-W1 CH2: and a bar is a bar OF THE TIMEFRAME READ. A 5m watch read
                 # at 15m polls each 15m bar three times; only the first poll of a bar may count.
+                # The stored bar is THE rule (review 1 F1): a retry after a counted read finds its
+                # bar stored and adds nothing, and a retry after a FAILED regime read finds the
+                # previous bar stored and counts this one — which the attempt-count rule above
+                # used to skip. That rule is kept only for a row with no stored bar: attempt 1 ran
+                # pre-wave code, which counted the bar and had nowhere to record it.
                 if current_regime == row.last_verdict:
-                    already_counted_this_bar = row.fetch_fail_streak > 0 or (
-                        row.regime_bar_epoch is not None and bar_epoch <= row.regime_bar_epoch
-                    )
+                    if row.regime_bar_epoch is not None:
+                        already_counted_this_bar = bar_epoch <= row.regime_bar_epoch
+                    else:
+                        already_counted_this_bar = row.fetch_fail_streak > 0
                     new_streak = row.last_verdict_streak + (0 if already_counted_this_bar else 1)
                 else:
                     new_streak = 1

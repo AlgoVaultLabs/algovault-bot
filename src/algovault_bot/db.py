@@ -854,7 +854,10 @@ _LEGACY_REGIME_READ_SQL: Final = (
 def _migrate_watchlists_regime_read(cur: sqlite3.Cursor) -> None:
     """TG-REGIME-15M-W1 CH2: add `regime_tf_read` (the timeframe a regime watch was last read at)
     and `regime_bar_epoch` (the start of the bar that read counted) to an EXISTING watchlists
-    table, and backfill `regime_tf_read` on every regime/both row with the pre-wave read.
+    table, and backfill `regime_tf_read` with the pre-wave read on every row that holds regime
+    state: every regime/both row, and a `calls` row with a `regime_last_seen` (review 1 F2 —
+    `add_watch` flips alert_type in place and keeps that state, so switching such a row back to
+    regime after the deploy must re-baseline too).
 
     That backfill is what makes the cutover SILENT: the alert engine re-baselines a row whose
     stored read differs from the read it now makes, instead of comparing a 15m regime against a
@@ -881,7 +884,8 @@ def _migrate_watchlists_regime_read(cur: sqlite3.Cursor) -> None:
             cur.execute("ALTER TABLE watchlists ADD COLUMN regime_bar_epoch INTEGER")
         cur.execute(
             f"UPDATE watchlists SET regime_tf_read = {_LEGACY_REGIME_READ_SQL} "
-            "WHERE alert_type IN ('regime', 'both') AND regime_tf_read IS NULL"
+            "WHERE (alert_type IN ('regime', 'both') OR regime_last_seen IS NOT NULL) "
+            "AND regime_tf_read IS NULL"
         )
         rows = cur.rowcount
         cur.execute("COMMIT")

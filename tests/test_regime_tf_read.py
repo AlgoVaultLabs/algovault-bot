@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
@@ -21,6 +22,7 @@ import pytest
 
 from algovault_bot import alert_engine, handlers, messages
 from algovault_bot import capabilities as cap
+from algovault_bot import dispatch_schedule as ds
 from algovault_bot import regime_timeframes as rtf
 from algovault_bot.alert_engine import WatchRow, format_regime_alert, process_one_row
 from algovault_bot.db import Database
@@ -313,17 +315,45 @@ def test_no_c7_on_an_alert_read_at_its_own_timeframe(monkeypatch: pytest.MonkeyP
 
 
 # ═══ CH2 — streaks count bars of the timeframe read; the cutover re-baselines silently ═════════
+#
+# Every tick below lands at the instant production services that bucket (review 1 F1): the
+# dispatcher fires a bucket 75% into it plus grace plus the row's jitter, on the :10 tick, so a
+# 15m bucket N is serviced 790 s (jitter 0) or 850 s (jitter 1) after it opens and its +60 s
+# retry lands in the NEXT wall-clock bar. A test that polls at bar open cannot see that.
 
-# 2026-11-02 00:00 UTC: aligned to every timeframe's bar, so `BASE + k * 900` is the k-th 15m bar.
+# 2026-11-02 00:00 UTC: aligned to every timeframe's bar.
 BASE = int(datetime(2026, 11, 2, tzinfo=timezone.utc).timestamp())
+
+# 15m rows: chat 1 draws jitter 0, chat 4 jitter 1 (asserted in `_due_tick`'s callers below).
+JITTER_0, JITTER_1 = 1, 4
+
+
+@pytest.fixture(autouse=True)
+def _production_dispatch_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default schedule (75% offset, 1 min grace, 3 min jitter window), whatever the env."""
+    for name in (ds.ENV_OFFSET_PCT, ds.ENV_CLOSE_GRACE_MIN, ds.ENV_JITTER_WINDOW_MIN):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _due_tick(key: tuple[int, str, str, str], bucket: int, late_ticks: int = 0) -> int:
+    """The `OnCalendar=*:*:10` tick at which production services `bucket` for this row (plus
+    `late_ticks` whole ticks: a retry, or a budget/deadline deferral)."""
+    chat, coin, tf, ex = key
+    due = (bucket + ds.offset_seconds(tf) + ds.close_grace_min() * 60
+           + ds.jitter_minutes(chat, coin, tf, ex) * 60)
+    tick = due + (10 - due) % 60 + late_ticks * 60
+    assert ds.target_epoch(tf, tick, chat, coin, ex) == bucket, "the tick services THIS bucket"
+    return tick
 
 
 class _ScriptMcp:
-    """Sync `call_tool` double. Answers get_market_regime from a script (one entry per call; an
-    exception instance is raised), HOLD for get_trade_call. Records the timeframe each read used."""
+    """Sync `call_tool` double. get_market_regime answers from `regimes`, get_trade_call from
+    `calls` (HOLD once exhausted); an exception instance in either script is raised. Records the
+    timeframe each regime read used."""
 
-    def __init__(self, regimes: list[Any]) -> None:
+    def __init__(self, regimes: list[Any], calls: list[Any] | None = None) -> None:
         self._regimes = list(regimes)
+        self._calls = list(calls or [])
         self.regime_tfs: list[str] = []
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -333,7 +363,10 @@ class _ScriptMcp:
             if isinstance(nxt, BaseException):
                 raise nxt
             return {"regime": nxt, "confidence": 70}
-        return {"call": "HOLD", "confidence": 30, "price": 100.0}
+        call = self._calls.pop(0) if self._calls else "HOLD"
+        if isinstance(call, BaseException):
+            raise call
+        return {"call": call, "confidence": 30, "price": 100.0}
 
 
 @pytest.fixture()
@@ -394,16 +427,22 @@ async def _tick(db: Database, mcp: _ScriptMcp, key: tuple[int, str, str, str], n
     return await process_one_row(None, mcp, db, _reread(db, key), now_epoch=now)
 
 
-async def test_a_5m_watch_polled_three_times_in_one_15m_bar_adds_at_most_one(
+# ── one 15m bar is one observation, however often a 5m watch polls it ─────────────────────────
+
+M = BASE + 900  # a 15m bar; a 5m watch has three dispatch buckets in it: M, M+300, M+600
+
+
+async def test_a_5m_watch_on_three_buckets_of_one_15m_bar_adds_one(
     tmp_db: Database, served_4: None, sent: list[str]
 ) -> None:
     key = _seed(tmp_db, "5m", regime_last_seen="RANGING", last_verdict="RANGING",
                 last_verdict_streak=1, regime_tf_read="15m", regime_bar_epoch=BASE)
     mcp = _ScriptMcp(["RANGING"] * 3)
-    for k in range(1, 4):  # :15, :20, :25 — three 5m polls inside the 15m bar opened at :15
-        await _tick(tmp_db, mcp, key, BASE + 900 + (k - 1) * 300 + 30)
+    for b in (M, M + 300, M + 600):
+        await _tick(tmp_db, mcp, key, _due_tick(key, b))
     assert mcp.regime_tfs == ["15m", "15m", "15m"]
     assert _state(tmp_db, key)["last_verdict_streak"] == 2  # 1 + one bar, not 1 + three polls
+    assert _state(tmp_db, key)["regime_bar_epoch"] == M
     assert sent == []
 
 
@@ -413,19 +452,119 @@ async def test_a_new_regime_alerts_only_on_the_second_15m_bar(
     key = _seed(tmp_db, "5m", regime_last_seen="RANGING", last_verdict="RANGING",
                 last_verdict_streak=5, regime_tf_read="15m", regime_bar_epoch=BASE)
     mcp = _ScriptMcp(["TRENDING_UP"] * 6)
-    for k in range(3):  # three polls inside the first 15m bar of the new regime
-        await _tick(tmp_db, mcp, key, BASE + 900 + k * 300 + 30)
+    for b in (M, M + 300, M + 600):  # the first 15m bar of the new regime
+        await _tick(tmp_db, mcp, key, _due_tick(key, b))
     assert sent == [], "one 15m bar is one observation, however often a 5m watch polls it"
     assert _state(tmp_db, key)["last_verdict_streak"] == 1
-    await _tick(tmp_db, mcp, key, BASE + 1800 + 30)  # the second 15m bar
+    await _tick(tmp_db, mcp, key, _due_tick(key, M + 900))  # the second 15m bar
     assert len(sent) == 1
     lines = sent[0].splitlines()
     assert lines[0] == "📊 Regime shift: BTC 5m on BINANCE"
     assert lines[1] == C7_15M
     assert "RANGING → 🟢 TRENDING_UP" in sent[0]
-    await _tick(tmp_db, mcp, key, BASE + 1800 + 330)
-    await _tick(tmp_db, mcp, key, BASE + 2700 + 30)
+    await _tick(tmp_db, mcp, key, _due_tick(key, M + 1200))
+    await _tick(tmp_db, mcp, key, _due_tick(key, M + 1800))
     assert len(sent) == 1
+
+
+# ── review 1 F1: the bar is the DISPATCH bucket's, so retries and deferrals stay in it ──────
+
+N = BASE + 1800  # a 15m dispatch bucket; N - 900 is the bar before it
+
+
+@pytest.mark.parametrize("chat_id", [JITTER_0, JITTER_1])
+async def test_a_retry_after_a_counted_read_adds_nothing(
+    chat_id: int, tmp_db: Database, served_4: None, sent: list[str]
+) -> None:
+    key = _seed(tmp_db, "15m", kind="both", chat_id=chat_id, regime_last_seen="RANGING",
+                last_verdict="RANGING", last_verdict_streak=3, regime_tf_read="15m",
+                regime_bar_epoch=N - 900)
+    mcp = _ScriptMcp(["RANGING"] * 3, calls=[McpError("upstream 502"), "HOLD", "HOLD"])
+    await _tick(tmp_db, mcp, key, _due_tick(key, N))  # counted; the calls lane fails
+    assert _state(tmp_db, key)["last_verdict_streak"] == 4
+    await _tick(tmp_db, mcp, key, _due_tick(key, N, late_ticks=1))  # the retry of bucket N
+    assert _state(tmp_db, key)["last_verdict_streak"] == 4, "a retry is the same bar"
+    await _tick(tmp_db, mcp, key, _due_tick(key, N + 900))
+    assert _state(tmp_db, key)["last_verdict_streak"] == 5
+    assert sent == []
+
+
+@pytest.mark.parametrize("chat_id", [JITTER_0, JITTER_1])
+async def test_a_retry_after_a_failed_regime_read_counts_its_bar(
+    chat_id: int, tmp_db: Database, served_4: None, sent: list[str]
+) -> None:
+    """The new regime was seen on bar N-1. Bucket N's regime read fails and its retry succeeds:
+    nothing counted bar N yet, so the retry must — and that is the second bar, so it alerts."""
+    key = _seed(tmp_db, "15m", chat_id=chat_id, regime_last_seen="RANGING",
+                last_verdict="TRENDING_UP", last_verdict_streak=1, regime_tf_read="15m",
+                regime_bar_epoch=N - 900)
+    mcp = _ScriptMcp([McpError("upstream 502"), "TRENDING_UP"])
+    await _tick(tmp_db, mcp, key, _due_tick(key, N))
+    assert sent == []
+    await _tick(tmp_db, mcp, key, _due_tick(key, N, late_ticks=1))
+    assert len(sent) == 1, "the alert fires on bucket N, not one bar late"
+    assert _state(tmp_db, key)["last_verdict_streak"] == 2
+
+
+@pytest.mark.parametrize("chat_id", [JITTER_0, JITTER_1])
+async def test_a_new_regime_on_a_retried_bucket_alerts_on_bucket_n_plus_1(
+    chat_id: int, tmp_db: Database, served_4: None, sent: list[str]
+) -> None:
+    key = _seed(tmp_db, "15m", kind="both", chat_id=chat_id, regime_last_seen="RANGING",
+                last_verdict="RANGING", last_verdict_streak=5, regime_tf_read="15m",
+                regime_bar_epoch=N - 900)
+    mcp = _ScriptMcp(["TRENDING_UP"] * 3, calls=[McpError("upstream 502"), "HOLD", "HOLD"])
+    await _tick(tmp_db, mcp, key, _due_tick(key, N))
+    await _tick(tmp_db, mcp, key, _due_tick(key, N, late_ticks=1))
+    assert sent == []
+    assert _state(tmp_db, key)["regime_bar_epoch"] == N, "the retry stays in bucket N's bar"
+    await _tick(tmp_db, mcp, key, _due_tick(key, N + 900))
+    assert len(sent) == 1, "the second bar of the new regime alerts on bucket N+1"
+
+
+@pytest.mark.parametrize("chat_id", [JITTER_0, JITTER_1])
+async def test_a_one_tick_deferral_stays_in_its_bucket(
+    chat_id: int, tmp_db: Database, served_4: None, sent: list[str]
+) -> None:
+    key = _seed(tmp_db, "15m", chat_id=chat_id, regime_last_seen="RANGING",
+                last_verdict="RANGING", last_verdict_streak=5, regime_tf_read="15m",
+                regime_bar_epoch=N - 900)
+    mcp = _ScriptMcp(["TRENDING_UP"] * 2)
+    await _tick(tmp_db, mcp, key, _due_tick(key, N, late_ticks=1))  # budget-deferred one tick
+    assert _state(tmp_db, key)["regime_bar_epoch"] == N
+    await _tick(tmp_db, mcp, key, _due_tick(key, N + 900))
+    assert len(sent) == 1, "the second bar of the new regime alerts on bucket N+1"
+
+
+def test_the_two_15m_fixture_rows_are_jitter_0_and_jitter_1() -> None:
+    assert ds.jitter_minutes(JITTER_0, "BTC", "15m", "BINANCE") == 0
+    assert ds.jitter_minutes(JITTER_1, "BTC", "15m", "BINANCE") == 1
+    assert _due_tick((JITTER_0, "BTC", "15m", "BINANCE"), N) == N + 790
+    assert _due_tick((JITTER_1, "BTC", "15m", "BINANCE"), N) == N + 850
+
+
+# ── review 1 F3: CH2.2 governs a 30m watch too — read at 1h, it needs two 1h bars ───────────
+
+
+@pytest.mark.parametrize("chat_id", [1, 5])  # jitter 0 and jitter 2 on 30m
+async def test_a_30m_watch_read_at_1h_needs_two_1h_bars(
+    chat_id: int, tmp_db: Database, served_4: None, sent: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    H = BASE + 3600
+    key = _seed(tmp_db, "30m", chat_id=chat_id, regime_last_seen="RANGING",
+                last_verdict="RANGING", last_verdict_streak=3, regime_tf_read="1h",
+                regime_bar_epoch=H - 3600)
+    caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
+    mcp = _ScriptMcp(["TRENDING_UP"] * 3)
+    await _tick(tmp_db, mcp, key, _due_tick(key, H))
+    await _tick(tmp_db, mcp, key, _due_tick(key, H + 1800))
+    assert mcp.regime_tfs == ["1h", "1h"]
+    assert sent == [], "two 30m buckets of one 1h bar are one observation"
+    assert _state(tmp_db, key)["last_verdict_streak"] == 1
+    await _tick(tmp_db, mcp, key, _due_tick(key, H + 3600))
+    assert len(sent) == 1
+    assert _rebaseline_events(caplog) == [], "the read did not change: no re-baseline"
 
 
 def _rebaseline_events(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
@@ -438,6 +577,11 @@ def _rebaseline_events(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]
         if isinstance(ev, dict) and ev.get("event") == "regime_rebaseline":
             out.append(ev)
     return out
+
+
+# ── the silent cutover ────────────────────────────────────────────────────────────────────
+
+D = BASE + 86_400  # a dispatch bucket aligned to every timeframe's bar
 
 
 @pytest.mark.parametrize(
@@ -454,24 +598,22 @@ async def test_the_cutover_tick_rebaselines_silently(
     key = _seed(tmp_db, asked, regime_last_seen="RANGING", last_verdict="TRENDING_UP",
                 last_verdict_streak=1, regime_tf_read="1h", regime_pending="RANGING")
     caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
-    now = BASE + 86_400 + 30
     mcp = _ScriptMcp(["TRENDING_UP", "TRENDING_UP"])
 
-    out = await _tick(tmp_db, mcp, key, now)
+    out = await _tick(tmp_db, mcp, key, _due_tick(key, D))
 
     assert mcp.regime_tfs == [new_read]
     assert sent == [], "the re-baselining tick sends nothing"
     assert get_quota_state(tmp_db, 1).used == 0, "and charges nothing"
-    bar = TF_SECONDS[new_read]
     assert _state(tmp_db, key) == {
         "regime_last_seen": "TRENDING_UP", "last_verdict": "TRENDING_UP", "last_verdict_streak": 1,
-        "regime_tf_read": new_read, "regime_bar_epoch": now // bar * bar, "regime_pending": None,
+        "regime_tf_read": new_read, "regime_bar_epoch": D, "regime_pending": None,
     }
     assert _rebaseline_events(caplog) == [{"event": "regime_rebaseline", "from": "1h", "to": new_read}]
     assert out["regime"] != "fired"
 
     # The next bar of the same regime is not a shift either: the baseline IS that regime now.
-    await _tick(tmp_db, mcp, key, now + bar)
+    await _tick(tmp_db, mcp, key, _due_tick(key, D + TF_SECONDS[new_read]))
     assert sent == []
     assert _state(tmp_db, key)["last_verdict_streak"] == 2
 
@@ -483,16 +625,42 @@ async def test_a_failed_read_defers_the_cutover_to_the_next_good_tick(
                 last_verdict_streak=1, regime_tf_read="1h")
     caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
     mcp = _ScriptMcp([McpError("upstream 502"), "TRENDING_UP"])
-    await _tick(tmp_db, mcp, key, BASE + 30)
+    await _tick(tmp_db, mcp, key, _due_tick(key, N))
     assert _state(tmp_db, key)["regime_tf_read"] == "1h"
     assert _rebaseline_events(caplog) == []
-    await _tick(tmp_db, mcp, key, BASE + 90)
+    await _tick(tmp_db, mcp, key, _due_tick(key, N, late_ticks=1))
     assert _state(tmp_db, key)["regime_tf_read"] == "15m"
     assert sent == []
     assert len(_rebaseline_events(caplog)) == 1
 
 
-# ── an unchanged read behaves as origin/main did, send for send ───────────────────────────────
+async def test_a_calls_row_with_regime_state_switched_to_regime_rebaselines_silently(
+    tmp_path: Any, served_4: None, sent: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review 1 F2. A watch that was regime/both before the wave and is `calls` at migration still
+    holds 1h-read regime state; the backfill gives it the legacy read, so switching it back to
+    regime after the deploy re-baselines instead of comparing a 15m read with a 1h baseline."""
+    path = str(tmp_path / "state.db")
+    d = Database(path)
+    key = _seed(d, "15m", kind="calls", regime_last_seen="RANGING", last_verdict="RANGING",
+                last_verdict_streak=4)
+    with sqlite3.connect(path) as conn:  # the DB as origin/main left it
+        conn.execute("ALTER TABLE watchlists DROP COLUMN regime_bar_epoch")
+        conn.execute("ALTER TABLE watchlists DROP COLUMN regime_tf_read")
+    d = Database(path)  # the new code's migration
+    assert _state(d, key)["regime_tf_read"] == "1h"
+    d.add_watch(1, "BTC", "15m", "BINANCE", "regime")  # /watch BTC 15m regime on the same row
+    caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
+    mcp = _ScriptMcp(["TRENDING_UP", "TRENDING_UP"])
+    await _tick(d, mcp, key, _due_tick(key, N))
+    await _tick(d, mcp, key, _due_tick(key, N + 900))
+    assert sent == []
+    assert get_quota_state(d, 1).used == 0
+    assert _rebaseline_events(caplog) == [{"event": "regime_rebaseline", "from": "1h", "to": "15m"}]
+
+
+# ── a read equal to the watch's own timeframe behaves as origin/main did, send for send ──────
+# (AC5's byte-identical claim covers exactly these rows; a 30m watch read at 1h is CH2.2's, above.)
 
 
 def _origin_main_sends(
@@ -524,20 +692,21 @@ SEQ = ["RANGING", "RANGING", "TRENDING_UP", "TRENDING_UP", "TRENDING_UP", "RANGI
 
 
 @pytest.mark.parametrize(
-    ("tf", "kind", "read_before"),
-    [("1h", "regime", "1h"), ("4h", "both", "4h"), ("1d", "regime", "1d"), ("1h", "both", None)],
+    ("tf", "kind", "read_before", "chat_id"),
+    [("1h", "regime", "1h", 4), ("4h", "both", "4h", 6), ("1d", "regime", "1d", 5),
+     ("1h", "both", None, 1), ("15m", "regime", "15m", JITTER_1)],
 )
-async def test_an_unchanged_read_sends_what_origin_main_sent(
-    tf: str, kind: str, read_before: str | None, tmp_db: Database, served_4: None, sent: list[str],
-    caplog: pytest.LogCaptureFixture,
+async def test_a_read_equal_to_the_watch_timeframe_sends_what_origin_main_sent(
+    tf: str, kind: str, read_before: str | None, chat_id: int, tmp_db: Database, served_4: None,
+    sent: list[str], caplog: pytest.LogCaptureFixture,
 ) -> None:
-    key = _seed(tmp_db, tf, kind=kind, regime_last_seen="RANGING", last_verdict="RANGING",
-                last_verdict_streak=3, regime_tf_read=read_before)
+    key = _seed(tmp_db, tf, kind=kind, chat_id=chat_id, regime_last_seen="RANGING",
+                last_verdict="RANGING", last_verdict_streak=3, regime_tf_read=read_before)
     caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
     mcp = _ScriptMcp(list(SEQ))
     bar = TF_SECONDS[tf]
     for k in range(len(SEQ)):
-        await _tick(tmp_db, mcp, key, BASE + (k + 1) * bar + 30)  # one poll per bar, as dispatched
+        await _tick(tmp_db, mcp, key, _due_tick(key, BASE + (k + 1) * bar))  # one poll per bucket
     expected = _origin_main_sends(SEQ, last_seen="RANGING", last_verdict="RANGING", streak=3)
     assert expected, "the fixture must exercise sends"
     assert sent == [_pre_wave_text(tf, prev, cur) for prev, cur in expected]

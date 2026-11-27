@@ -235,3 +235,30 @@ def test_record_fetch_failure_writes_the_read_too(tmp_db: Database) -> None:
     )
     r = _read_state(tmp_db)
     assert (r["regime_tf_read"], r["regime_bar_epoch"]) == ("15m", 1_788_450_300)
+
+
+def test_a_calls_row_holding_regime_state_is_backfilled_too(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review 1 F2: `add_watch` flips alert_type in place and keeps the regime state, so a calls row
+    that was regime/both earlier still carries a 1h-read `regime_last_seen`; it gets the legacy
+    read. A calls row with no regime state stays NULL."""
+    path = str(tmp_path / "state.db")
+    d = Database(path)
+    d.upsert_subscriber(1, "u", "en")
+    for coin, tf, seen in (("AAX", "15m", "RANGING"), ("BBX", "4h", "VOLATILE"), ("CCX", "15m", None)):
+        d.add_watch(1, coin, tf, "BINANCE", "calls")
+        with d._cursor() as cur:
+            cur.execute(
+                "UPDATE watchlists SET regime_last_seen = ?, last_verdict = ? WHERE coin = ?",
+                (seen, seen or "", coin),
+            )
+    with sqlite3.connect(path) as conn:
+        for col in _NEW_COLS:
+            conn.execute(f"ALTER TABLE watchlists DROP COLUMN {col}")
+    caplog.set_level(logging.INFO, logger="algovault_bot.db")
+    Database(path)
+    with sqlite3.connect(path) as conn:
+        got = dict(conn.execute("SELECT coin, regime_tf_read FROM watchlists"))
+    assert got == {"AAX": "1h", "BBX": "4h", "CCX": None}
+    assert _backfill_events(caplog) == [{"event": "watchlists_regime_read_backfill", "rows": 2}]
