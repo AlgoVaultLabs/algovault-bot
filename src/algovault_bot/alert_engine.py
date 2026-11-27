@@ -100,6 +100,11 @@ class WatchRow:
     # row. None (never fetched, or unparseable: `is_due`'s own reading) makes a service
     # `serviced_first`, which the dispatch-timing guard counts and never judges.
     last_fetched_epoch: int | None = None
+    # TG-REGIME-15M-W1 CH2 — the timeframe the regime lane last read this watch at, and the start
+    # of the bar that read counted. None = never read by this code (a new watch, a calls row, a
+    # test double): the read is adopted as-is, with no re-baseline.
+    regime_tf_read: str | None = None
+    regime_bar_epoch: int | None = None
 
 
 def _row_get(r: Any, key: str) -> Any:
@@ -124,7 +129,13 @@ def _row_from_sqlite(r: Any) -> WatchRow:
         last_verdict_streak=int(r["last_verdict_streak"] or 0),
         fetch_fail_streak=int(_row_get(r, "fetch_fail_streak") or 0),
         last_fetched_epoch=_iso_to_epoch(_row_get(r, "last_fetched_at")),
+        regime_tf_read=_row_get(r, "regime_tf_read"),
+        regime_bar_epoch=_maybe_optional_int(_row_get(r, "regime_bar_epoch")),
     )
+
+
+def _maybe_optional_int(v: Any) -> int | None:
+    return None if v is None else int(v)
 
 
 REGIME_GLYPH = {
@@ -471,15 +482,22 @@ async def call_tool_async(mcp: Any, name: str, arguments: dict[str, Any]) -> dic
 
 
 async def process_one_row(
-    bot: Bot, mcp: McpClient, db: Database, row: WatchRow
+    bot: Bot, mcp: McpClient, db: Database, row: WatchRow, *, now_epoch: int | None = None
 ) -> dict[str, Any]:
-    """Process a single watchlist row. Returns a structured-log dict for journal."""
+    """Process a single watchlist row. Returns a structured-log dict for journal.
+
+    `now_epoch` places the regime read in its bar (TG-REGIME-15M-W1 CH2); None reads the clock
+    when the read returns, which is what `run_cycle` uses."""
     fetched: dict[str, Any] = {"regime": "skip", "trade_call": "skip"}
     # Set by either lane's `except McpError`. Decides whether this tick SERVICED the bucket.
     mcp_failed = False
     new_verdict = row.last_verdict or ""
     new_streak = row.last_verdict_streak
     regime_seen: str | None = row.regime_last_seen
+    # TG-REGIME-15M-W1 CH2 — what this tick learned about the read; None keeps the stored value.
+    regime_tf_read: str | None = None
+    regime_bar_epoch: int | None = None
+    rebaselined = False
 
     if row.alert_type in ("regime", "both"):
         try:
@@ -494,8 +512,25 @@ async def process_one_row(
             current_regime = regime_result.get("regime", "")
             confidence = _maybe_int(regime_result.get("confidence"))
             fetched["regime"] = "ok"
-
+            # TG-REGIME-15M-W1 CH2 — the bar this read counts: the READ timeframe's bar holding
+            # `now`. The response carries no bar time (its `timestamp` is the request instant).
+            bar_s = TF_SECONDS[regime_tf]
+            bar_epoch = (int(time.time()) if now_epoch is None else now_epoch) // bar_s * bar_s
             if current_regime:
+                regime_tf_read, regime_bar_epoch = regime_tf, bar_epoch
+
+            if current_regime and row.regime_tf_read is not None and row.regime_tf_read != regime_tf:
+                # TG-REGIME-15M-W1 CH2 — SILENT CUTOVER. The read changed timeframe (the 15m
+                # rollout, or a served-set change), so `regime_last_seen` and the streak describe
+                # another timeframe's regime. Comparing across them would page a "shift" that is
+                # only the timeframe changing. Re-baseline to this read: no send, no charge.
+                new_verdict, new_streak, regime_seen = current_regime, 1, current_regime
+                rebaselined = True
+                fetched["regime"] = "rebaselined"
+                log.info(json.dumps(
+                    {"event": "regime_rebaseline", "from": row.regime_tf_read, "to": regime_tf}
+                ))
+            elif current_regime:
                 # Streak counter: increment if same as last_verdict, else reset.
                 #
                 # OPS-BOT-DISPATCH-LATENCY-W1 CH1: `fetch_fail_streak > 0` means this tick is a
@@ -505,8 +540,13 @@ async def process_one_row(
                 # would let two retries manufacture the `new_streak >= 2` flap-suppression
                 # threshold out of a SINGLE bar. A regime change still resets to 1 on any
                 # attempt, so the counter stays coherent with `last_verdict` in every case.
+                #
+                # TG-REGIME-15M-W1 CH2: and a bar is a bar OF THE TIMEFRAME READ. A 5m watch read
+                # at 15m polls each 15m bar three times; only the first poll of a bar may count.
                 if current_regime == row.last_verdict:
-                    already_counted_this_bar = row.fetch_fail_streak > 0
+                    already_counted_this_bar = row.fetch_fail_streak > 0 or (
+                        row.regime_bar_epoch is not None and bar_epoch <= row.regime_bar_epoch
+                    )
                     new_streak = row.last_verdict_streak + (0 if already_counted_this_bar else 1)
                 else:
                     new_streak = 1
@@ -734,6 +774,8 @@ async def process_one_row(
         attempts, bucket_advanced, stamped = db.record_fetch_failure(
             row.chat_id, row.coin, row.timeframe, row.exchange,
             new_verdict, new_streak, regime_seen,
+            regime_tf_read=regime_tf_read, regime_bar_epoch=regime_bar_epoch,
+            clear_regime_pending=rebaselined,
         )
         fetched["fetch"] = "gave_up" if bucket_advanced else f"retry_{attempts}"
         # OPS-CLOSEDBAR-DISPATCH-OFFSET-INCIDENT-W2 — this tick's disposition for the dispatch
@@ -756,6 +798,8 @@ async def process_one_row(
         fetched["fired_epoch"] = db.update_watch_after_fetch(
             row.chat_id, row.coin, row.timeframe, row.exchange,
             new_verdict, new_streak, regime_seen,
+            regime_tf_read=regime_tf_read, regime_bar_epoch=regime_bar_epoch,
+            clear_regime_pending=rebaselined,
         )
         fetched["disposition"] = (
             "serviced_first" if row.last_fetched_epoch is None else "serviced"

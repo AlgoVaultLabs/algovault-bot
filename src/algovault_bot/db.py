@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS watchlists (
   last_verdict         TEXT,
   last_verdict_streak  INTEGER NOT NULL DEFAULT 0,
   added_at             TIMESTAMP NOT NULL DEFAULT (datetime('now')),
+  regime_tf_read       TEXT,
+  regime_bar_epoch     INTEGER,
   PRIMARY KEY (chat_id, coin, timeframe, exchange),
   FOREIGN KEY (chat_id) REFERENCES subscribers(chat_id) ON DELETE CASCADE
 );
@@ -839,6 +841,56 @@ def _migrate_scan_watches_rank_by(cur: sqlite3.Cursor) -> None:
             cur.execute("PRAGMA foreign_keys=ON")
 
 
+# TG-REGIME-15M-W1 CH2 — the read the PRE-wave code made for a regime watch: the watch's timeframe
+# if 1h/4h/1d, else 1h (the handlers module tuple + the alert engine's inline one, both retired by
+# this wave). Frozen for the one-time backfill below and used nowhere else. Its same-shaped sibling
+# `regime_timeframes.FALLBACK_REGIME_TIMEFRAMES` is a DIFFERENT fact (what every server serves);
+# keep the two apart.
+_LEGACY_REGIME_READ_SQL: Final = (
+    "CASE WHEN timeframe IN ('1h', '4h', '1d') THEN timeframe ELSE '1h' END"
+)
+
+
+def _migrate_watchlists_regime_read(cur: sqlite3.Cursor) -> None:
+    """TG-REGIME-15M-W1 CH2: add `regime_tf_read` (the timeframe a regime watch was last read at)
+    and `regime_bar_epoch` (the start of the bar that read counted) to an EXISTING watchlists
+    table, and backfill `regime_tf_read` on every regime/both row with the pre-wave read.
+
+    That backfill is what makes the cutover SILENT: the alert engine re-baselines a row whose
+    stored read differs from the read it now makes, instead of comparing a 15m regime against a
+    1h `regime_last_seen` and paging a shift that is only the timeframe changing.
+
+    Guardrails (`_migrate_scan_watches_rank_by`'s): IDEMPOTENT — a PRAGMA pre-check, so a fresh DB
+    (its CREATE TABLE carries both columns) and an already-migrated one are no-ops; ATOMIC — the
+    ALTERs and the backfill run in one BEGIN IMMEDIATE … COMMIT and the pre-check is repeated
+    inside it, so the bot service and the cron racing to migrate at boot cannot both add a
+    column; ROW-PRESERVING — additive nullable columns, one UPDATE, nothing dropped.
+    """
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(watchlists)").fetchall()}
+    if not cols or {"regime_tf_read", "regime_bar_epoch"} <= cols:
+        return  # table absent (CREATE handles it) OR already migrated → no-op
+    cur.execute("BEGIN IMMEDIATE")
+    try:
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(watchlists)").fetchall()}
+        if {"regime_tf_read", "regime_bar_epoch"} <= cols:
+            cur.execute("COMMIT")  # another process migrated between the check and the lock
+            return
+        if "regime_tf_read" not in cols:
+            cur.execute("ALTER TABLE watchlists ADD COLUMN regime_tf_read TEXT")
+        if "regime_bar_epoch" not in cols:
+            cur.execute("ALTER TABLE watchlists ADD COLUMN regime_bar_epoch INTEGER")
+        cur.execute(
+            f"UPDATE watchlists SET regime_tf_read = {_LEGACY_REGIME_READ_SQL} "
+            "WHERE alert_type IN ('regime', 'both') AND regime_tf_read IS NULL"
+        )
+        rows = cur.rowcount
+        cur.execute("COMMIT")
+    except Exception:
+        cur.execute("ROLLBACK")
+        raise
+    log.info(json.dumps({"event": "watchlists_regime_read_backfill", "rows": rows}))
+
+
 def _connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, isolation_level=None, timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -946,6 +998,8 @@ class Database:
                 except sqlite3.OperationalError as e:
                     if "duplicate column name" not in str(e).lower():
                         raise
+            # TG-REGIME-15M-W1 CH2: the regime read + its bar, backfilled with the pre-wave read.
+            _migrate_watchlists_regime_read(cur)
 
     def _enforce_mode_660(self) -> None:
         # Spec C2 line 180: state.db mode 660 owner algovault-bot:algovault-bot.
@@ -1477,7 +1531,8 @@ class Database:
                 """
                 SELECT chat_id, coin, timeframe, exchange, alert_type,
                        regime_last_seen, regime_pending, last_fetched_at,
-                       last_verdict, last_verdict_streak, fetch_fail_streak
+                       last_verdict, last_verdict_streak, fetch_fail_streak,
+                       regime_tf_read, regime_bar_epoch
                 FROM watchlists
                 """
             )
@@ -2244,10 +2299,18 @@ class Database:
         last_verdict: str,
         last_verdict_streak: int,
         regime_last_seen: str | None,
+        *,
+        regime_tf_read: str | None = None,
+        regime_bar_epoch: int | None = None,
+        clear_regime_pending: bool = False,
     ) -> int | None:
         """Stamp the bucket as SERVICED. Returns the epoch actually written to
         `last_fetched_at` (RETURNING — the dispatch ledger records this exact value as
-        `fired_epoch`, never a second clock read), or None when the row is gone."""
+        `fired_epoch`, never a second clock read), or None when the row is gone.
+
+        TG-REGIME-15M-W1: `regime_tf_read` / `regime_bar_epoch` are written when given and kept
+        when None (a calls-only tick, or a tick whose regime read came back empty);
+        `clear_regime_pending` is the re-baseline's reset."""
         with self._cursor() as cur:
             row = cur.execute(
                 """
@@ -2256,11 +2319,18 @@ class Database:
                     last_verdict = ?,
                     last_verdict_streak = ?,
                     regime_last_seen = COALESCE(?, regime_last_seen),
-                    fetch_fail_streak = 0
+                    fetch_fail_streak = 0,
+                    regime_tf_read = COALESCE(?, regime_tf_read),
+                    regime_bar_epoch = COALESCE(?, regime_bar_epoch),
+                    regime_pending = CASE WHEN ? THEN NULL ELSE regime_pending END
                 WHERE chat_id = ? AND coin = ? AND timeframe = ? AND exchange = ?
                 RETURNING last_fetched_at
                 """,
-                (last_verdict, last_verdict_streak, regime_last_seen, chat_id, coin, timeframe, exchange),
+                (
+                    last_verdict, last_verdict_streak, regime_last_seen,
+                    regime_tf_read, regime_bar_epoch, int(clear_regime_pending),
+                    chat_id, coin, timeframe, exchange,
+                ),
             ).fetchone()
         return None if row is None else _iso_to_epoch(row["last_fetched_at"])
 
@@ -2394,6 +2464,10 @@ class Database:
         last_verdict_streak: int,
         regime_last_seen: str | None,
         max_attempts: int = MAX_FETCH_ATTEMPTS_PER_BUCKET,
+        *,
+        regime_tf_read: str | None = None,
+        regime_bar_epoch: int | None = None,
+        clear_regime_pending: bool = False,
     ) -> tuple[int, bool, int | None]:
         """The failure counterpart of :meth:`update_watch_after_fetch`.
 
@@ -2426,13 +2500,17 @@ class Database:
                              ELSE fetch_fail_streak + 1 END,
                     last_fetched_at =
                         CASE WHEN fetch_fail_streak + 1 >= ? THEN datetime('now')
-                             ELSE last_fetched_at END
+                             ELSE last_fetched_at END,
+                    regime_tf_read = COALESCE(?, regime_tf_read),
+                    regime_bar_epoch = COALESCE(?, regime_bar_epoch),
+                    regime_pending = CASE WHEN ? THEN NULL ELSE regime_pending END
                 WHERE chat_id = ? AND coin = ? AND timeframe = ? AND exchange = ?
                 RETURNING fetch_fail_streak, last_fetched_at
                 """,
                 (
                     last_verdict, last_verdict_streak, regime_last_seen,
                     max_attempts, max_attempts,
+                    regime_tf_read, regime_bar_epoch, int(clear_regime_pending),
                     chat_id, coin, timeframe, exchange,
                 ),
             ).fetchone()

@@ -13,17 +13,20 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 import pytest
 
+from algovault_bot import alert_engine, handlers, messages
 from algovault_bot import capabilities as cap
-from algovault_bot import handlers, messages
 from algovault_bot import regime_timeframes as rtf
-from algovault_bot.alert_engine import WatchRow, format_regime_alert
+from algovault_bot.alert_engine import WatchRow, format_regime_alert, process_one_row
 from algovault_bot.db import Database
 from algovault_bot.handlers import handle_regime
+from algovault_bot.mcp_client import McpError
+from algovault_bot.quota import get_quota_state
 from algovault_bot.validators import TF_SECONDS, TIMEFRAMES
 
 SERVED_4 = ("15m", "1h", "4h", "1d")
@@ -307,3 +310,236 @@ def test_no_c7_on_an_alert_read_at_its_own_timeframe(monkeypatch: pytest.MonkeyP
     plain = format_regime_alert(_row("15m"), "RANGING", "TRENDING_UP", 76)
     assert format_regime_alert(_row("15m"), "RANGING", "TRENDING_UP", 76, read_tf="15m") == plain
     assert "Read at" not in plain
+
+
+# ═══ CH2 — streaks count bars of the timeframe read; the cutover re-baselines silently ═════════
+
+# 2026-11-02 00:00 UTC: aligned to every timeframe's bar, so `BASE + k * 900` is the k-th 15m bar.
+BASE = int(datetime(2026, 11, 2, tzinfo=timezone.utc).timestamp())
+
+
+class _ScriptMcp:
+    """Sync `call_tool` double. Answers get_market_regime from a script (one entry per call; an
+    exception instance is raised), HOLD for get_trade_call. Records the timeframe each read used."""
+
+    def __init__(self, regimes: list[Any]) -> None:
+        self._regimes = list(regimes)
+        self.regime_tfs: list[str] = []
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "get_market_regime":
+            self.regime_tfs.append(arguments["timeframe"])
+            nxt = self._regimes.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return {"regime": nxt, "confidence": 70}
+        return {"call": "HOLD", "confidence": 30, "price": 100.0}
+
+
+@pytest.fixture()
+def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every regime alert text `_push` would have delivered."""
+    out: list[str] = []
+
+    async def _push(_bot: Any, _chat_id: int, text: str, **_kw: Any) -> bool:
+        out.append(text)
+        return True
+
+    monkeypatch.setattr(alert_engine, "_push", _push)
+    return out
+
+
+@pytest.fixture()
+def served_4(monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve(monkeypatch, _caps(list(SERVED_4)))
+
+
+def _seed(
+    db: Database, tf: str, *, kind: str = "regime", chat_id: int = 1, **state: Any
+) -> tuple[int, str, str, str]:
+    db.upsert_subscriber(chat_id, "u", "en")
+    db.add_watch(chat_id, "BTC", tf, "BINANCE", kind)
+    if state:
+        cols = ", ".join(f"{k} = ?" for k in state)
+        with db._cursor() as cur:
+            cur.execute(
+                f"UPDATE watchlists SET {cols} WHERE chat_id = ? AND timeframe = ?",
+                (*state.values(), chat_id, tf),
+            )
+    return (chat_id, "BTC", tf, "BINANCE")
+
+
+def _reread(db: Database, key: tuple[int, str, str, str]) -> WatchRow:
+    """The row as `run_cycle` reads it each tick."""
+    with db._cursor() as cur:
+        r = cur.execute(
+            "SELECT * FROM watchlists WHERE chat_id = ? AND coin = ? AND timeframe = ? AND exchange = ?",
+            key,
+        ).fetchone()
+    return alert_engine._row_from_sqlite(r)
+
+
+def _state(db: Database, key: tuple[int, str, str, str]) -> dict[str, Any]:
+    with db._cursor() as cur:
+        r = cur.execute(
+            "SELECT regime_last_seen, last_verdict, last_verdict_streak, regime_tf_read, "
+            "regime_bar_epoch, regime_pending FROM watchlists "
+            "WHERE chat_id = ? AND coin = ? AND timeframe = ? AND exchange = ?",
+            key,
+        ).fetchone()
+    return dict(r)
+
+
+async def _tick(db: Database, mcp: _ScriptMcp, key: tuple[int, str, str, str], now: int) -> dict:
+    return await process_one_row(None, mcp, db, _reread(db, key), now_epoch=now)
+
+
+async def test_a_5m_watch_polled_three_times_in_one_15m_bar_adds_at_most_one(
+    tmp_db: Database, served_4: None, sent: list[str]
+) -> None:
+    key = _seed(tmp_db, "5m", regime_last_seen="RANGING", last_verdict="RANGING",
+                last_verdict_streak=1, regime_tf_read="15m", regime_bar_epoch=BASE)
+    mcp = _ScriptMcp(["RANGING"] * 3)
+    for k in range(1, 4):  # :15, :20, :25 — three 5m polls inside the 15m bar opened at :15
+        await _tick(tmp_db, mcp, key, BASE + 900 + (k - 1) * 300 + 30)
+    assert mcp.regime_tfs == ["15m", "15m", "15m"]
+    assert _state(tmp_db, key)["last_verdict_streak"] == 2  # 1 + one bar, not 1 + three polls
+    assert sent == []
+
+
+async def test_a_new_regime_alerts_only_on_the_second_15m_bar(
+    tmp_db: Database, served_4: None, sent: list[str]
+) -> None:
+    key = _seed(tmp_db, "5m", regime_last_seen="RANGING", last_verdict="RANGING",
+                last_verdict_streak=5, regime_tf_read="15m", regime_bar_epoch=BASE)
+    mcp = _ScriptMcp(["TRENDING_UP"] * 6)
+    for k in range(3):  # three polls inside the first 15m bar of the new regime
+        await _tick(tmp_db, mcp, key, BASE + 900 + k * 300 + 30)
+    assert sent == [], "one 15m bar is one observation, however often a 5m watch polls it"
+    assert _state(tmp_db, key)["last_verdict_streak"] == 1
+    await _tick(tmp_db, mcp, key, BASE + 1800 + 30)  # the second 15m bar
+    assert len(sent) == 1
+    lines = sent[0].splitlines()
+    assert lines[0] == "📊 Regime shift: BTC 5m on BINANCE"
+    assert lines[1] == C7_15M
+    assert "RANGING → 🟢 TRENDING_UP" in sent[0]
+    await _tick(tmp_db, mcp, key, BASE + 1800 + 330)
+    await _tick(tmp_db, mcp, key, BASE + 2700 + 30)
+    assert len(sent) == 1
+
+
+def _rebaseline_events(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    out = []
+    for rec in caplog.records:
+        try:
+            ev = json.loads(rec.getMessage())
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("event") == "regime_rebaseline":
+            out.append(ev)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("asked", "new_read"),
+    [("15m", "15m"), ("5m", "15m"), ("3m", "15m"), ("2h", "4h"), ("8h", "1d"), ("12h", "1d")],
+)
+async def test_the_cutover_tick_rebaselines_silently(
+    asked: str, new_read: str, tmp_db: Database, served_4: None, sent: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The row was read at 1h by the old mapping (the backfill). Primed so that WITHOUT a
+    re-baseline this tick would fire: the new read equals `last_verdict` (streak 1 -> 2) and
+    differs from `regime_last_seen`."""
+    key = _seed(tmp_db, asked, regime_last_seen="RANGING", last_verdict="TRENDING_UP",
+                last_verdict_streak=1, regime_tf_read="1h", regime_pending="RANGING")
+    caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
+    now = BASE + 86_400 + 30
+    mcp = _ScriptMcp(["TRENDING_UP", "TRENDING_UP"])
+
+    out = await _tick(tmp_db, mcp, key, now)
+
+    assert mcp.regime_tfs == [new_read]
+    assert sent == [], "the re-baselining tick sends nothing"
+    assert get_quota_state(tmp_db, 1).used == 0, "and charges nothing"
+    bar = TF_SECONDS[new_read]
+    assert _state(tmp_db, key) == {
+        "regime_last_seen": "TRENDING_UP", "last_verdict": "TRENDING_UP", "last_verdict_streak": 1,
+        "regime_tf_read": new_read, "regime_bar_epoch": now // bar * bar, "regime_pending": None,
+    }
+    assert _rebaseline_events(caplog) == [{"event": "regime_rebaseline", "from": "1h", "to": new_read}]
+    assert out["regime"] != "fired"
+
+    # The next bar of the same regime is not a shift either: the baseline IS that regime now.
+    await _tick(tmp_db, mcp, key, now + bar)
+    assert sent == []
+    assert _state(tmp_db, key)["last_verdict_streak"] == 2
+
+
+async def test_a_failed_read_defers_the_cutover_to_the_next_good_tick(
+    tmp_db: Database, served_4: None, sent: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    key = _seed(tmp_db, "15m", regime_last_seen="RANGING", last_verdict="TRENDING_UP",
+                last_verdict_streak=1, regime_tf_read="1h")
+    caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
+    mcp = _ScriptMcp([McpError("upstream 502"), "TRENDING_UP"])
+    await _tick(tmp_db, mcp, key, BASE + 30)
+    assert _state(tmp_db, key)["regime_tf_read"] == "1h"
+    assert _rebaseline_events(caplog) == []
+    await _tick(tmp_db, mcp, key, BASE + 90)
+    assert _state(tmp_db, key)["regime_tf_read"] == "15m"
+    assert sent == []
+    assert len(_rebaseline_events(caplog)) == 1
+
+
+# ── an unchanged read behaves as origin/main did, send for send ───────────────────────────────
+
+
+def _origin_main_sends(
+    seq: list[str], *, last_seen: str | None, last_verdict: str | None, streak: int
+) -> list[tuple[str | None, str]]:
+    """origin/main's regime lane on one poll per bar, no retries: +1 on the same regime, else 1;
+    fire when the streak reaches 2 on a regime other than the last one sent."""
+    sends: list[tuple[str | None, str]] = []
+    for cur in seq:
+        streak = streak + 1 if cur == last_verdict else 1
+        last_verdict = cur
+        if streak >= 2 and cur != last_seen:
+            sends.append((last_seen, cur))
+            last_seen = cur
+    return sends
+
+
+def _pre_wave_text(tf: str, prev: str | None, cur: str) -> str:
+    g = alert_engine.REGIME_GLYPH
+    return (
+        f"📊 Regime shift: BTC {tf} on BINANCE\n"
+        f"{g.get(prev or '', '')} {prev or 'UNKNOWN'} → {g.get(cur, '')} {cur}\n"
+        "Confidence: 70"
+    )
+
+
+SEQ = ["RANGING", "RANGING", "TRENDING_UP", "TRENDING_UP", "TRENDING_UP", "RANGING", "VOLATILE",
+       "RANGING", "RANGING", "TRENDING_DOWN", "TRENDING_DOWN", "RANGING", "RANGING"]
+
+
+@pytest.mark.parametrize(
+    ("tf", "kind", "read_before"),
+    [("1h", "regime", "1h"), ("4h", "both", "4h"), ("1d", "regime", "1d"), ("1h", "both", None)],
+)
+async def test_an_unchanged_read_sends_what_origin_main_sent(
+    tf: str, kind: str, read_before: str | None, tmp_db: Database, served_4: None, sent: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    key = _seed(tmp_db, tf, kind=kind, regime_last_seen="RANGING", last_verdict="RANGING",
+                last_verdict_streak=3, regime_tf_read=read_before)
+    caplog.set_level(logging.INFO, logger="algovault_bot.alert_engine")
+    mcp = _ScriptMcp(list(SEQ))
+    bar = TF_SECONDS[tf]
+    for k in range(len(SEQ)):
+        await _tick(tmp_db, mcp, key, BASE + (k + 1) * bar + 30)  # one poll per bar, as dispatched
+    expected = _origin_main_sends(SEQ, last_seen="RANGING", last_verdict="RANGING", streak=3)
+    assert expected, "the fixture must exercise sends"
+    assert sent == [_pre_wave_text(tf, prev, cur) for prev, cur in expected]
+    assert mcp.regime_tfs == [tf] * len(SEQ)
+    assert _rebaseline_events(caplog) == []
