@@ -66,6 +66,7 @@ from .quota import (
     resolve_ladder,
 )
 from .capabilities import rank_label, rank_lens_help, recognized_rank_tokens
+from .regime_timeframes import read_note, regime_timeframes, resolve_regime_tf, series
 from .scan_digest import cadence_for_timeframe, is_valid_cadence, render_scan_digest_line
 
 log = logging.getLogger(__name__)
@@ -576,10 +577,9 @@ def handle_scan(
 # surface — no registry change. The recurring side of the same tools is
 # /watch <COIN> <TF> [EXCH] regime|calls|both. Shape mirrors /scan (impl +
 # test-seam + parse + format).
-
-# get_market_regime classifies at 1h/4h/1d only; finer TFs coarse-grain to 1h
-# (same as the alert engine's regime path, alert_engine.py).
-REGIME_TFS = ("1h", "4h", "1d")
+#
+# TG-REGIME-15M-W1: the timeframe read is `regime_timeframes.resolve_regime_tf` — the ONE mapping,
+# shared with the alert engine and fed by /capabilities.
 
 _REGIME_GLYPHS = {
     "TRENDING_UP": "📈",
@@ -590,19 +590,24 @@ _REGIME_GLYPHS = {
 
 # TG-COPY-DEFAULTS-VENUES-W1 (R5/R7): friendly error blocks — fire ONLY on invalid args
 # (bare /regime + /call now run the BTC 1h Binance default). Self-contained (no ↳ append).
-_USAGE_REGIME = (
-    "🤔 I couldn't read that regime check.\n"
-    "\n"
-    "Format: /regime <coin> <timeframe> [exchange]\n"
-    "Regime works on 1h, 4h, or 1d. Exchange optional (default Binance).\n"
-    "\n"
-    "Try:\n"
-    "   /regime BTC 4h\n"
-    "   /regime ETH 1h Bybit\n"
-    "\n"
-    "Tip: just type /regime for BTC 1h on Binance.\n"
-    "❓ Full guide → /help"
-)
+# TG-REGIME-15M-W1 (C5): a function, so its timeframe list renders from the served set.
+def _usage_regime() -> str:
+    served = series(regime_timeframes(), "or", serial_comma=True)
+    return (
+        "🤔 I couldn't read that regime check.\n"
+        "\n"
+        "Format: /regime <coin> <timeframe> [exchange]\n"
+        f"Regime works on {served}. Exchange optional (default Binance).\n"
+        "\n"
+        "Try:\n"
+        "   /regime BTC 4h\n"
+        "   /regime ETH 1h Bybit\n"
+        "\n"
+        "Tip: just type /regime for BTC 1h on Binance.\n"
+        "❓ Full guide → /help"
+    )
+
+
 _USAGE_CALL = (
     "🤔 I couldn't read that call.\n"
     "\n"
@@ -664,12 +669,19 @@ def _parse_coin_tf_exchange(args: list[str]) -> tuple[str, str, str]:
     return coin, timeframe, exchange
 
 
-def _format_regime_reply(coin: str, timeframe: str, exchange: str, result: dict) -> str:
+def _format_regime_reply(
+    coin: str, timeframe: str, exchange: str, result: dict, *, asked_tf: str | None = None
+) -> str:
+    """Titled by the timeframe READ. TG-REGIME-15M-W1 (C7): when that differs from the asked
+    one, the line under the title says so; equal (or not given) → no line, the pre-wave shape."""
     regime = result.get("regime", "?")
     conf = result.get("confidence")
     glyph = _REGIME_GLYPHS.get(str(regime), "📊")
     conf_str = f" · conf {conf}" if conf is not None else ""
-    lines = [f"📊 Regime — {coin} {timeframe} on {exchange}", "", f"{glyph} {regime}{conf_str}"]
+    lines = [f"📊 Regime — {coin} {timeframe} on {exchange}"]
+    if asked_tf is not None and asked_tf != timeframe:
+        lines.append(read_note(timeframe))
+    lines += ["", f"{glyph} {regime}{conf_str}"]
     suggestion = result.get("suggestion")
     if suggestion:
         lines.append(f"💡 {suggestion}")
@@ -688,7 +700,7 @@ def handle_regime(
         try:
             coin, timeframe, exchange = _parse_coin_tf_exchange(list(args))
         except ValidationError:
-            return _USAGE_REGIME  # self-contained friendly error (R5)
+            return _usage_regime()  # self-contained friendly error (R5)
     state = get_quota_state(db, chat_id)
     if state.exhausted:
         # V2 CH1 R3 — still RETURNS a value (L2's `pull` rule), but the value is a
@@ -697,7 +709,7 @@ def handle_regime(
         return compose_pull_refusal(
             "regime", state, resolve_ladder(db), db.get_acquisition_source(chat_id), lang_code
         )
-    regime_tf = timeframe if timeframe in REGIME_TFS else "1h"
+    regime_tf = resolve_regime_tf(timeframe)
     try:
         result = _regime_via_mcp(coin, regime_tf, exchange)
     except McpError as e:
@@ -706,7 +718,7 @@ def handle_regime(
     if not result.get("regime"):
         return messages.symbol_unknown_message(coin, exchange)
     consume_quota(db, chat_id, units=1)
-    return _format_regime_reply(coin, regime_tf, exchange, result)
+    return _format_regime_reply(coin, regime_tf, exchange, result, asked_tf=timeframe)
 
 
 def _format_call_reply(

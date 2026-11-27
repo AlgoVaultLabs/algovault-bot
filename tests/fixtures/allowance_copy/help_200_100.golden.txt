@@ -37,7 +37,7 @@ Scan lenses (how to rank the top coins):
 
 ━━ Check right now ━━
 📈 /call <coin> <timeframe> [exchange]     one BUY/SELL/HOLD call (default BTC 1h Binance)
-📊 /regime <coin> <timeframe> [exchange]   the market's mood, 1h/4h/1d (default BTC 1h Binance)
+📊 /regime <coin> <timeframe> [exchange]   the market's mood, 15m/1h/4h/1d (default BTC 1h Binance)
 💰 /funding [how many]                     biggest funding gaps across exchanges (default top 5)
 
 ━━ Manage ━━

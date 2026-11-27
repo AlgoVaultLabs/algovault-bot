@@ -26,6 +26,9 @@ from .batch import DEFAULT_TOP_N, TF_ORDER
 from .plan_ladder import STARTER_PRICE_6MONTH_USD
 # `plan_ladder` imports nothing local, so this cannot cycle — same edge `referral.py` uses to
 # reach `lang`.
+# TG-REGIME-15M-W1 (C6): the served regime set. `regime_timeframes` imports only `capabilities` and
+# `validators`, neither of which imports this module, so this cannot cycle either.
+from .regime_timeframes import regime_timeframes
 
 
 #: The signup path, WITHOUT a plan. GROWTH-TG-PLAN-PICKER-W1 R3 moved `?plan=starter` out of this
@@ -305,6 +308,8 @@ def help_message(monthly_total: int, daily_total: int) -> str:
         if daily_cap_is_material(monthly_total, daily_total)
         else f"Free tier: {monthly_total} alerts a month. "
     )
+    # TG-REGIME-15M-W1 (C6): /regime's timeframes render from the served set, never typed.
+    regime_tfs = "/".join(regime_timeframes())
     return (
     "📖 AlgoVault — full command guide\n"
     "\n"
@@ -345,7 +350,7 @@ def help_message(monthly_total: int, daily_total: int) -> str:
     "\n"
     "━━ Check right now ━━\n"
     "📈 /call <coin> <timeframe> [exchange]     one BUY/SELL/HOLD call (default BTC 1h Binance)\n"
-    "📊 /regime <coin> <timeframe> [exchange]   the market's mood, 1h/4h/1d (default BTC 1h Binance)\n"
+    f"📊 /regime <coin> <timeframe> [exchange]   the market's mood, {regime_tfs} (default BTC 1h Binance)\n"
     "💰 /funding [how many]                     biggest funding gaps across exchanges (default top 5)\n"
     "\n"
     "━━ Manage ━━\n"

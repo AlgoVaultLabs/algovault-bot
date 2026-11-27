@@ -1,7 +1,7 @@
 {
-  "server": "algovault-crypto-quant-signal-mcp",
-  "version": "fallback-snapshot",
-  "_note": "Committed offline fallback for the TG bot — regenerate from projectCapabilities() when the registry changes (FEATURE-PARITY-CHANNELS-W1 CH3).",
+  "server": "crypto-quant-signal-mcp",
+  "version": "1.36.0",
+  "_note": "Committed offline fallback for the TG bot (Tier 2 of capabilities.fetch_capabilities). Refreshed 2026-11-27 by TG-REGIME-15M-W1 from the live GET https://api.algovault.com/capabilities (server 1.36.0), once REGIME-15M-SERVE-W1 had published tools[].timeframes. Regenerate it from the live projection whenever the registry changes (FEATURE-PARITY-CHANNELS-W1 CH3).",
   "tools": [
     {
       "name": "get_trade_call",
@@ -10,16 +10,31 @@
         "mcp": true,
         "httpX402": true,
         "bot": true,
-        "webhook": true
+        "webhook": true,
+        "a2mcp": true,
+        "acp": true
       },
       "quota": {
-        "unit": "per-non-hold",
-        "holdFree": true
+        "unit": "per-call",
+        "holdFree": false
       },
       "x402": {
         "basePriceUsd": 0.02
       },
-      "description": "Composite verdict BUY SELL HOLD trade call for crypto perpetual futures on Binance Bybit OKX Bitget Hyperliquid. Returns verdict, confidence, market regime, funding rate, reasoning. Verified track record, merkle anchor on Base — on-chain verified. MCP tool for trading. Cross-venue multi-exchange AI trading signal for Claude trading agents.",
+      "description": "Returns a composite verdict — BUY SELL HOLD trade call with confidence and market regime — for one crypto or tokenized-stock perpetual futures. One asset only; whole-market scan: scan_trade_calls. Read-only: live exchange APIs, no orders. Verified track record: get_track_record or performance://signal-performance; on-chain verified merkle anchor.",
+      "timeframes": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "8h",
+        "12h",
+        "1d"
+      ],
       "enabled": true
     },
     {
@@ -29,16 +44,31 @@
         "mcp": true,
         "httpX402": true,
         "bot": true,
-        "webhook": true
+        "webhook": true,
+        "a2mcp": true,
+        "acp": true
       },
       "quota": {
-        "unit": "per-non-hold",
-        "holdFree": true
+        "unit": "per-call",
+        "holdFree": false
       },
       "x402": {
         "basePriceUsd": 0.02
       },
-      "description": "Composite verdict BUY SELL HOLD trade call for crypto perpetual futures on Binance Bybit OKX Bitget Hyperliquid. Returns verdict, confidence, market regime, funding rate, reasoning. Verified track record, merkle anchor on Base — on-chain verified. MCP tool for trading. Cross-venue multi-exchange AI trading signal for Claude trading agents.",
+      "description": "Returns a composite verdict — BUY SELL HOLD trade call with confidence and market regime — for one crypto or tokenized-stock perpetual futures. One asset only; whole-market scan: scan_trade_calls. Read-only: live exchange APIs, no orders. Verified track record: get_track_record or performance://signal-performance; on-chain verified merkle anchor. [ALIAS] This tool is an alias of get_trade_call — same behavior, kept for backward compatibility. Prefer get_trade_call for new integrations.",
+      "timeframes": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "8h",
+        "12h",
+        "1d"
+      ],
       "enabled": true
     },
     {
@@ -48,7 +78,9 @@
         "mcp": true,
         "httpX402": true,
         "bot": true,
-        "webhook": true
+        "webhook": true,
+        "a2mcp": true,
+        "acp": false
       },
       "quota": {
         "unit": "per-call",
@@ -57,7 +89,13 @@
       "x402": {
         "basePriceUsd": 0.02
       },
-      "description": "Market regime classifier — TRENDING_UP TRENDING_DOWN RANGING VOLATILE — for crypto perpetual futures on Binance Bybit OKX Bitget Hyperliquid. Composite verdict blends trend ranging signals, volatility, cross-venue funding rate sentiment. Returns label, confidence, strategy hint. MCP tool for trading. Verified track record, merkle anchor on Base.",
+      "description": "Returns the market regime — TRENDING_UP TRENDING_DOWN RANGING VOLATILE — with confidence and a strategy hint, for one crypto perpetual futures. Composite verdict: trend ranging + cross-venue funding rate. Read-only, live exchange APIs. Verified track record: get_track_record or performance://signal-performance; on-chain verified merkle anchor.",
+      "timeframes": [
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
       "enabled": true
     },
     {
@@ -67,7 +105,9 @@
         "mcp": true,
         "httpX402": true,
         "bot": true,
-        "webhook": false
+        "webhook": false,
+        "a2mcp": true,
+        "acp": true
       },
       "quota": {
         "unit": "per-call",
@@ -76,7 +116,7 @@
       "x402": {
         "basePriceUsd": 0.01
       },
-      "description": "Cross-venue funding arbitrage scanner. Funding rate spreads across Binance Bybit OKX Bitget Hyperliquid perpetual futures — long one, short other. Composite verdict, multi-exchange funding intelligence. MCP tool for trading. AI trading signal for crypto quant + Claude trading agents. Verified track record, on-chain verified merkle anchor on Base.",
+      "description": "Ranked cross-venue funding arbitrage across major crypto perpetual futures venues — funding rate spreads, long one venue short another, as a BUY SELL HOLD composite verdict per pair. AI trading signal for crypto quant and Claude trading agents. Trade call via get_trade_call, market regime via get_market_regime. On-chain verified merkle anchor.",
       "enabled": true
     },
     {
@@ -84,50 +124,130 @@
       "canonical": "scan_trade_calls",
       "channels": {
         "mcp": true,
-        "httpX402": false,
+        "httpX402": true,
         "bot": true,
-        "webhook": true
+        "webhook": true,
+        "a2mcp": true,
+        "acp": true
       },
       "quota": {
-        "unit": "per-non-hold-min1",
-        "holdFree": true
+        "unit": "per-verdict",
+        "holdFree": false
       },
-      "x402": null,
-      "description": "Cross-asset market scanner — composite verdict BUY SELL HOLD trade calls across the top 1-100 crypto perpetual futures by open interest on Binance Bybit OKX Bitget Hyperliquid. Returns ranked non-HOLD calls with confidence and market regime. One scan, whole-market coverage for AI trading agents. Use get_trade_call for per-coin depth and reasoning.",
+      "x402": {
+        "basePriceUsd": 0.02
+      },
+      "description": "Returns ranked BUY SELL HOLD trade calls across the top crypto perpetual futures by open interest — one scan for whole-market coverage, each with confidence and market regime. Use this for breadth; use get_trade_call for per-coin depth and reasoning. Read-only: reads live exchange APIs, places no orders.",
+      "lenses": {
+        "param": "rankBy",
+        "values": [
+          "oi",
+          "volume",
+          "gainers",
+          "losers",
+          "movers",
+          "funding_positive",
+          "funding_negative",
+          "volatility",
+          "oi_change"
+        ],
+        "aliases": {
+          "oi": "oi",
+          "vol": "volume",
+          "gain": "gainers",
+          "lose": "losers",
+          "move": "movers",
+          "pfr": "funding_positive",
+          "nfr": "funding_negative",
+          "atr": "volatility",
+          "oid": "oi_change"
+        },
+        "default": "oi"
+      },
+      "timeframes": [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "8h",
+        "12h",
+        "1d"
+      ],
       "enabled": true
     },
     {
-      "name": "get_equity_call",
-      "canonical": "get_equity_call",
+      "name": "scan_market_regimes",
+      "canonical": "scan_market_regimes",
       "channels": {
         "mcp": true,
         "httpX402": false,
         "bot": false,
-        "webhook": false
+        "webhook": false,
+        "a2mcp": false,
+        "acp": false
       },
       "quota": {
-        "unit": "per-non-hold",
-        "holdFree": true
+        "unit": "per-verdict",
+        "holdFree": false
       },
       "x402": null,
-      "description": "Composite daily-bar trade call (BUY/SELL/HOLD) for a US equity or ETF, with confidence, market regime, and the technical factors that drove it. Universe = top US equities by dollar-volume plus index and crypto-proxy ETFs (SPY, QQQ, IBIT, …). Verdicts are computed once per session from Databento EQUS.MINI daily bars. Out-of-universe tickers return a structured SYMBOL_NOT_IN_UNIVERSE error with nearest-symbol suggestions. Accepts BRK-B or BRK.B.",
+      "description": "Screens a whole crypto perpetual futures venue by market regime — TRENDING_UP TRENDING_DOWN RANGING VOLATILE — and returns each matching coin with confidence, trend strength, ADX, volatility ratio and how long the regime has held. Rows are the market regime classifier output for the last closed bar, sampled on Binance, Bybit, OKX and Bitget; another venue, or a timeframe a venue cannot serve, is refused with the alternatives. Billing: one call per returned row; non-matching coins are free. For a live single-coin read with cross-venue funding, call get_market_regime. Read-only.",
+      "timeframes": [
+        "1h",
+        "4h",
+        "1d"
+      ],
       "enabled": true
     },
     {
-      "name": "get_equity_regime",
-      "canonical": "get_equity_regime",
+      "name": "pre_trade_check",
+      "canonical": "pre_trade_check",
       "channels": {
         "mcp": true,
-        "httpX402": false,
+        "httpX402": true,
         "bot": false,
-        "webhook": false
+        "webhook": false,
+        "a2mcp": false,
+        "acp": false
       },
       "quota": {
         "unit": "per-call",
         "holdFree": false
       },
-      "x402": null,
-      "description": "Market regime for a US equity or ETF (defaults to SPY): trending_up, trending_down, compression, or ranging, with a confidence score. Derived from daily-bar trend strength (ADX/DI), persistence (Hurst), and volatility compression.",
+      "x402": {
+        "basePriceUsd": 0.02
+      },
+      "description": "Returns a pre-trade check of a crypto perpetual futures order against your own rules: each passes or fails with its numbers, then GO, CAUTION or WAIT. Adds isolated liquidation distance, whether it hits before your stop, fees, accuracy needed to break even over your hold, funding by venue (cross-venue) and the regime. Read-only: places no orders.",
+      "timeframes": [
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "get_support_resistance_zones",
+      "canonical": "get_support_resistance_zones",
+      "channels": {
+        "mcp": true,
+        "httpX402": true,
+        "bot": false,
+        "webhook": false,
+        "a2mcp": false,
+        "acp": false
+      },
+      "quota": {
+        "unit": "per-verdict",
+        "holdFree": false
+      },
+      "x402": {
+        "basePriceUsd": 0.02
+      },
+      "description": "Returns support and resistance zones for one coin on one venue's perpetuals, such as Binance, Bybit or OKX, for one to three timeframes. Read-only. Per timeframe: up to 3 support and 3 resistance zones, ranked outward from price, each with its low and high, distance from price, bars touched in the last 90, tests in the last 30, last touch, and whether it flipped between support and resistance after two closes through it. Also returns volume against its 20-bar average and flags such as no zone above (price above every zone in its history). Use with get_trade_call or get_market_regime for the same coin. (Beta)",
       "enabled": true
     },
     {
@@ -137,14 +257,16 @@
         "mcp": true,
         "httpX402": false,
         "bot": false,
-        "webhook": false
+        "webhook": false,
+        "a2mcp": false,
+        "acp": false
       },
       "quota": {
         "unit": "rate-limited",
         "holdFree": false
       },
       "x402": null,
-      "description": "Ask AlgoVault a natural-language question — get a synthesized answer with citations, grounded in the canonical knowledge bundle (every MCP tool description, response shape, integration tutorial, and code example). Use this when you need an explanation, code pattern, or \"how do I\" answer. For raw ranked snippets without LLM synthesis, use search_knowledge (faster, no quota cost). Quota: Free 10/month, Starter 50/month, Pro 200/month, Enterprise 2000/month.",
+      "description": "Returns a synthesized natural-language answer with citations, grounded in the AlgoVault knowledge bundle (every MCP tool description, response shape, integration tutorial, and code example). Use when you need an explanation, code pattern, or how-to; for raw ranked snippets without LLM synthesis use search_knowledge (faster, no quota cost). Read-only: calls an LLM, no other side effects. Quota: Free 10/month, Starter 50, Pro 200, Enterprise 2000.",
       "enabled": true
     },
     {
@@ -154,14 +276,35 @@
         "mcp": true,
         "httpX402": false,
         "bot": false,
-        "webhook": false
+        "webhook": false,
+        "a2mcp": false,
+        "acp": false
       },
       "quota": {
         "unit": "rate-limited",
         "holdFree": false
       },
       "x402": null,
-      "description": "Ask AlgoVault any question about its MCP tools, response shapes, integration patterns (LangChain / LlamaIndex / MAF / CrewAI), or code examples. Returns ranked snippets from the canonical knowledge bundle. Use this BEFORE attempting any tool call to confirm correct parameter usage and avoid hallucinating tool shapes. Fast (BM25 lexical search, no LLM call, no quota cost). For natural-language synthesized answers, use chat_knowledge instead.",
+      "description": "Returns ranked snippets from the AlgoVault knowledge bundle answering a question about its MCP tools, response shapes, integration patterns (LangChain, LlamaIndex, MAF, CrewAI), or code examples. Call this BEFORE other tool calls to confirm parameter usage and avoid hallucinating tool shapes. Fast: BM25 lexical search, no LLM call, no quota cost. For a synthesized natural-language answer use chat_knowledge. Read-only, no side effects.",
+      "enabled": true
+    },
+    {
+      "name": "get_track_record",
+      "canonical": "get_track_record",
+      "channels": {
+        "mcp": true,
+        "httpX402": false,
+        "bot": false,
+        "webhook": false,
+        "a2mcp": false,
+        "acp": false
+      },
+      "quota": {
+        "unit": "rate-limited",
+        "holdFree": false
+      },
+      "x402": null,
+      "description": "Returns the AlgoVault track record — aggregated PFE win rates by call type, timeframe and asset tier, plus the evaluation methodology and window. The same verified aggregate the performance://signal-performance resource serves, callable from harnesses that bridge tools only. Defaults to the compact aggregate; use include for the per-asset, per-venue or recent-signal breakdowns. Read-only, no side effects.",
       "enabled": true
     }
   ]

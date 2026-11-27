@@ -61,6 +61,7 @@ from .quota import (
     refuse_and_notify,
 )
 from .rate_limit import TELEGRAM_GLOBAL_SEMAPHORE
+from .regime_timeframes import read_note, resolve_regime_tf
 from .validators import TF_SECONDS
 
 
@@ -140,11 +141,17 @@ def format_regime_alert(
     current: str,
     confidence: int,
     cta: str | None = None,
+    *,
+    read_tf: str | None = None,
 ) -> str:
+    """Titled by the WATCH's timeframe. TG-REGIME-15M-W1 (C7): when the regime was read at a
+    different timeframe, the line under the title says so; equal (or not given) → no line."""
     prev_glyph = REGIME_GLYPH.get(prev or "", "")
     cur_glyph = REGIME_GLYPH.get(current, "")
-    parts = [
-        f"📊 Regime shift: {row.coin} {row.timeframe} on {row.exchange}",
+    parts = [f"📊 Regime shift: {row.coin} {row.timeframe} on {row.exchange}"]
+    if read_tf is not None and read_tf != row.timeframe:
+        parts.append(read_note(read_tf))
+    parts += [
         f"{prev_glyph} {prev or 'UNKNOWN'} → {cur_glyph} {current}",
         f"Confidence: {confidence}",
     ]
@@ -476,8 +483,9 @@ async def process_one_row(
 
     if row.alert_type in ("regime", "both"):
         try:
-            # get_market_regime supports {1h, 4h, 1d}; for shorter TFs we coarse-grain to 1h.
-            regime_tf = row.timeframe if row.timeframe in ("1h", "4h", "1d") else "1h"
+            # TG-REGIME-15M-W1: the finest SERVED timeframe at or above the watch's — the one
+            # mapping (`regime_timeframes`), shared with /regime and fed by /capabilities.
+            regime_tf = resolve_regime_tf(row.timeframe)
             regime_result = await call_tool_async(
                 mcp,
                 "get_market_regime",
@@ -536,6 +544,7 @@ async def process_one_row(
                         cta = None
                         text = format_regime_alert(
                             row, row.regime_last_seen, current_regime, confidence, cta=cta,
+                            read_tf=regime_tf,
                         )
                         if await _push(bot, row.chat_id, text, db=db):
                             regime_seen = current_regime

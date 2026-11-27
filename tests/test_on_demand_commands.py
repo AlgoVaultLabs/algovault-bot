@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from algovault_bot import handlers, messages
+from algovault_bot import handlers, messages, regime_timeframes
 from algovault_bot.db import Database
 from algovault_bot.handlers import handle_call, handle_regime, register_handlers
 from algovault_bot.mcp_client import McpError
@@ -44,16 +44,25 @@ def test_regime_success_consumes_one(tmp_db: Database, monkeypatch: pytest.Monke
     assert get_quota_state(tmp_db, 1).used == 1
 
 
-def test_regime_coarse_grains_fine_tf(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_regime_reads_the_finest_served_tf_at_or_above(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
     captured: dict[str, str] = {}
 
     def _fake(coin: str, tf: str, exchange: str) -> dict:
         captured["tf"] = tf
         return {"regime": "RANGING", "confidence": 50}
 
+    # TG-REGIME-15M-W1: the served set comes from /capabilities (here: what SERVE publishes).
+    served = {"tools": [{"name": "get_market_regime", "timeframes": ["15m", "1h", "4h", "1d"]}]}
+    monkeypatch.setattr(regime_timeframes, "fetch_capabilities", lambda *a, **k: served)
+    regime_timeframes._reset_regime_timeframes_cache()
     monkeypatch.setattr(handlers, "_regime_via_mcp", _fake)
-    handle_regime(tmp_db, 1, "u", "en", ["BTC", "5m"])
-    assert captured["tf"] == "1h", "5m coarse-grains to 1h for get_market_regime"
+    try:
+        handle_regime(tmp_db, 1, "u", "en", ["BTC", "5m"])
+    finally:
+        regime_timeframes._reset_regime_timeframes_cache()
+    assert captured["tf"] == "15m", "5m reads 15m — the finest served timeframe at or above it"
 
 
 def test_regime_exhausted_returns_upgrade(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
