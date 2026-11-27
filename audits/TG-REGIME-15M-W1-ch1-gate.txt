@@ -30,3 +30,8 @@ CH1_TESTS=PASS
 GREP_LEG=PASS
 #
 CH1_GREEN
+#
+# RE-RUN after review 1 (FIX at 8bc7453), at 8e72c3c, 2026-11-27T14:22Z — CH1 code untouched by the fix:
+#   bash scripts/lint.sh -> ruff clean, mypy "no issues found in 44 source files"; the CH1 test set -> 94 passed
+#   (test_regime_tf_read grew by the CH2 fix tests); grep leg on HEAD -> the same two hits, 0 others.
+CH1_GREEN

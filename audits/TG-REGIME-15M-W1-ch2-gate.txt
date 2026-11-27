@@ -35,3 +35,43 @@ CH2_TESTS=PASS
 MUTATION=RED_CAUGHT
 #
 CH2_GREEN
+#
+# ── REVIEW 1 FIX ROUND (review 1 FIX at 8bc7453: F1-F3; rulings bound in the spec) — at 8e72c3c, 2026-11-27T14:22Z
+# F1: the regime bar is the READ timeframe's bar holding the row's DISPATCH BUCKET
+#   (dispatch_schedule.target_epoch(row.timeframe, now, chat, coin, exchange) // bar_s * bar_s), replacing the
+#   wall-clock floor. The stored bar is the already-counted rule; the attempt-count rule is kept only for a row with
+#   no stored bar (attempt 1 ran pre-wave code). Every CH2 engine test now ticks at the production due instant
+#   (75% offset + 1 min grace + jitter, on the :10 tick): 15m jitter 0 -> bucket+790 s, jitter 1 -> bucket+850 s.
+#   New: a retry after a counted read adds nothing; a retry after a FAILED regime read counts its bar and alerts on
+#   bucket N; a new regime seen on a retried bucket alerts on bucket N+1; a one-tick deferral stays in its bucket and
+#   the alert fires on bucket N+1 — each for a jitter-0 and a jitter-1 15m row.
+# F2: the backfill WHERE is (alert_type IN ('regime','both') OR regime_last_seen IS NOT NULL) AND regime_tf_read
+#   IS NULL. New: test_db — a calls row with regime_last_seen gets the legacy read, one without stays NULL;
+#   engine — a pre-wave calls row holding regime state, switched to regime after the migration, re-baselines
+#   1h -> 15m silently (0 sent, 0 charged, one regime_rebaseline).
+# F3: a 30m watch read at 1h needs two 1h bars (two 30m buckets of one 1h bar = one observation; no re-baseline).
+#   The byte-identical-to-origin/main test now covers rows whose watch timeframe EQUALS the read: 1h, 4h, 1d, a new
+#   1h both row, and a 15m row (now that 15m reads 15m).
+# Seen red first: before the F1/F2 change, 8 of the new/rewritten engine tests failed (the 5m three-bucket pair under
+#   the wall clock, both failed-regime-read retries, the jitter-1 retry/deferral cases, the calls->regime switch);
+#   with the pre-F2 WHERE restored, the two F2 tests failed.
+#
+# CH2 TESTS — .venv/bin/pytest -q tests/test_db.py tests/test_regime_tf_read.py tests/test_fetch_retry_bucket.py
+#   tests/test_regime_quota_metering.py tests/test_alert_engine.py -> 95 passed
+#   (test_fetch_retry_bucket's same-bar retry case still green: it re-reads a row without regime_bar_epoch, the
+#   attempt-count fallback)
+CH2_TESTS=PASS
+#
+# MUTATION — committed alert_engine.py sha16 89c281eace461726; suite = test_regime_tf_read + test_fetch_retry_bucket +
+#   test_regime_quota_metering + test_db:
+#   M1 remove the bar comparison (attempt rule only) -> 6 failed, 80 passed (5m three-bucket pair, failed-read retry
+#      x2, 30m x2)
+#   M2 remove the re-baseline branch -> 8 failed, 78 passed (cutover x6, deferred cutover, calls->regime switch)
+#   M3 revert to the wall-clock bar -> 5 failed, 81 passed (5m three-bucket pair, jitter-1 counted retry, jitter-1
+#      retried bucket N+1, jitter-1 deferral)
+#   M4 restore 8bc7453's `fetch_fail_streak > 0 or <bar compare>` -> 2 failed, 84 passed (failed-read retry x2)
+#   F2 restore the regime/both-only WHERE (db.py) -> 2 failed (test_db + engine calls->regime)
+#   Restored: alert_engine.py sha16 89c281eace461726 (== committed); 86 passed.
+MUTATION=RED_CAUGHT
+#
+CH2_GREEN
