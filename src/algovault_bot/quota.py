@@ -1120,6 +1120,11 @@ def build_plan_refusal_text(db: Database, chat_id: int, state: QuotaState) -> Mo
     )
 
 
+#: The self-serve ladder's rungs, LOWEST FIRST — the only values `picker_above_tier` returns
+#: besides None, and the order `higher_picker_rung` compares in.
+_PICKER_RUNGS: Final[tuple[str, ...]] = ("starter", "pro", "enterprise")
+
+
 def picker_above_tier(state: QuotaState) -> str | None:
     """THE one derivation of "which rung must the plan picker NOT offer this chat".
 
@@ -1148,7 +1153,23 @@ def picker_above_tier(state: QuotaState) -> str | None:
     et = state.effective_tier
     if et.source != "mirror":
         return None
-    return et.tier if et.tier in ("starter", "pro", "enterprise") else None
+    return et.tier if et.tier in _PICKER_RUNGS else None
+
+
+def higher_picker_rung(a: str | None, b: str | None) -> str | None:
+    """The higher of two `picker_above_tier` results, in ladder order, None lowest.
+
+    PRICING-PREPAID-FIRST-BOT-W1 review 1 F3 — `Pay monthly instead` in a GROUP answers for two
+    identities at once (the chat, and the member who tapped), and must withhold whatever either of
+    them already holds. A value outside the ladder ranks with None — refuse, never throw — so an
+    unrecognised tier can never withhold a rung.
+    """
+
+    def rank(rung: str | None) -> int:
+        return _PICKER_RUNGS.index(rung) + 1 if rung in _PICKER_RUNGS else 0
+
+    top = max(rank(a), rank(b))
+    return _PICKER_RUNGS[top - 1] if top else None
 
 
 async def refuse_and_notify(

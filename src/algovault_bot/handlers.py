@@ -62,6 +62,7 @@ from .quota import (
     consume_quota,
     effective_tier,
     get_quota_state,
+    higher_picker_rung,
     picker_above_tier,
     record_call_delivered,
     resolve_ladder,
@@ -1867,9 +1868,21 @@ def register_handlers(app: Application, db: Database) -> None:
         In row above /help's picker) stays where it was (`keyboards.swap_in_picker`).
 
         🛑 ONLY THE CAMPAIGN COMES FROM THE CALLBACK DATA. `above_tier` and the utm_medium source
-        are recomputed from the chat's own state, exactly as the surface that rendered the picker
-        computed them, so a tap can never sell a rung the chat already holds or mis-tag a channel.
-        Both reads are the fail-soft helpers every picker surface uses.
+        are recomputed from state, never from the payload, through the fail-soft helpers every
+        picker surface uses — so a tap can never sell a rung already held or mis-tag a channel.
+
+        WHOSE state (review 1 F3). In a private chat the chat IS the tapper, and both come from
+        that one id. In a GROUP they are two identities, and the picker being replaced may have
+        been rendered for either: the ⬆️ menu renders for the tapper (`_on_menu_callback`:
+        from_user.id), /upgrade and /help for the chat (`_user_meta`: effective_chat.id). The swap
+        edits a message every member sees and a signup link names no chat, so:
+
+            above_tier = the HIGHER rung of the chat's and the tapper's (ladder order, None lowest;
+                         `quota.higher_picker_rung`) — never re-offer what either already holds
+            source     = the chat's acquisition source, else the tapper's
+
+        A free member tapping a paid group's picker may therefore see fewer monthly rungs than
+        the 6-month view offered them; that direction is accepted (ruling 2026-12-14).
 
         Refuses, never throws: no campaign (it did not fit the payload) means no truthful
         utm_campaign, so the message is left as it is; a failed edit (e.g. a second tap, "message
@@ -1883,16 +1896,22 @@ def register_handlers(app: Application, db: Database) -> None:
         campaign = match.group(1) if match else None
         chat = update.effective_chat
         cid = chat.id if chat is not None else (q.from_user.id if q.from_user else 0)
+        uid = q.from_user.id if q.from_user is not None else cid
         if not campaign:
             log.warning(
                 '{"event": "pay_monthly_without_campaign", "chat_id": %d, "data": %s}',
                 cid, json.dumps(q.data),
             )
             return
+        source = _acquisition_source_or_none(cid)
+        above = _picker_above_tier(cid)
+        if uid != cid:
+            # A group: the tapper is a second identity (see the docstring). A private chat never
+            # reaches here, so its two reads and its result are exactly what they were.
+            source = source or _acquisition_source_or_none(uid)
+            above = higher_picker_rung(above, _picker_above_tier(uid))
         monthly = keyboards.plan_picker_monthly_kb(
-            resolve_ladder(db), campaign,
-            _acquisition_source_or_none(cid),
-            above_tier=_picker_above_tier(cid),
+            resolve_ladder(db), campaign, source, above_tier=above
         )
         current = q.message.reply_markup if isinstance(q.message, Message) else None
         try:

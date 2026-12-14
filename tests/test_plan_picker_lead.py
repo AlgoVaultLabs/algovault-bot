@@ -298,15 +298,20 @@ def _pay_monthly_handler(db: Database):  # noqa: ANN202
 
 
 class _Query:
-    """A callback query on a REAL `telegram.Message` that carries the keyboard being tapped."""
+    """A callback query on a REAL `telegram.Message` that carries the keyboard being tapped.
+
+    `user_id` is the TAPPER. It defaults to the chat (a private chat); a group passes both."""
 
     def __init__(self, data: str, chat_id: int, markup: InlineKeyboardMarkup | None,
-                 *, fail_edit: bool = False) -> None:
+                 *, fail_edit: bool = False, user_id: int | None = None) -> None:
+        tapper = chat_id if user_id is None else user_id
         self.data = data
-        self.from_user = SimpleNamespace(id=chat_id, username="tester", language_code="en")
+        self.from_user = SimpleNamespace(id=tapper, username="tester", language_code="en")
         self.message = Message(
             message_id=1, date=NOW(),
-            chat=SimpleNamespace(id=chat_id, type="private"),  # type: ignore[arg-type]
+            chat=SimpleNamespace(  # type: ignore[arg-type]
+                id=chat_id, type="private" if tapper == chat_id else "group"
+            ),
             text="⬆️ Upgrade — pick a plan", reply_markup=markup,
         )
         self.answered = False
@@ -327,7 +332,7 @@ class _Query:
 
 
 def _tap(db: Database, q: _Query) -> None:
-    upd = SimpleNamespace(callback_query=q, effective_chat=SimpleNamespace(id=q.from_user.id))
+    upd = SimpleNamespace(callback_query=q, effective_chat=SimpleNamespace(id=q.message.chat.id))
     asyncio.run(_pay_monthly_handler(db)(upd, SimpleNamespace()))
 
 
@@ -440,6 +445,63 @@ def test_a_failed_edit_is_logged_not_raised(db: Database) -> None:
     q = _Query(_pay_monthly_data(lead), 5108, lead, fail_edit=True)
     _tap(db, q)  # must not raise
     assert q.answered
+
+
+# ── review 1 F3 — in a group the chat and the tapper are two identities ───────
+#
+# The menu renders its picker for the TAPPER (`_on_menu_callback`: from_user.id); /upgrade and
+# /help render for the CHAT (`_user_meta`: effective_chat.id). The swap edits a message every
+# group member sees and a signup link names no chat, so the monthly picker withholds the HIGHER
+# of the two rungs and is tagged with the chat's source, else the tapper's. Synthetic ids: a
+# negative id is a group, as Telegram numbers them.
+
+
+def test_in_a_group_a_MENU_rendered_picker_withholds_the_tappers_rung(db: Database) -> None:
+    """Tapper Starter, group free: the menu showed the tapper Pro only, and the monthly picker it
+    swaps in must too — tagged with the tapper's source, because the group has none."""
+    _linked_starter(db, 5201)
+    assert db.set_acquisition_source_first_touch(5201, "devto") is True
+    menu_picker = keyboards.plan_picker_kb(SIX_LED, "start_welcome", "devto", above_tier="starter")
+    q = _Query(_pay_monthly_data(menu_picker), -5202, menu_picker, user_id=5201)
+    _tap(db, q)
+    (edited,) = q.edits
+    assert [[t for t, _ in row] for row in _rows(edited)] == [["Pro · $49/mo"], [STARS]]
+    (url,) = [b.url for b in _url_buttons(edited)]
+    assert url.endswith("plan=pro&interval=month&utm_source=tg_bot"
+                        "&utm_campaign=start_welcome&utm_medium=devto"), url
+
+
+def test_in_a_group_a_COMMAND_rendered_picker_withholds_the_groups_rung(db: Database) -> None:
+    """Group Starter, tapper free: /upgrade showed the group Pro only, and a free member's tap must
+    not reopen Starter. The chat's own source wins over the tapper's."""
+    _linked_starter(db, -5203)
+    assert db.set_acquisition_source_first_touch(-5203, "geo") is True
+    db.upsert_subscriber(5204, "u", "en")
+    assert db.set_acquisition_source_first_touch(5204, "devto") is True
+    cmd_picker = keyboards.plan_picker_kb(SIX_LED, "upgrade_command", "geo", above_tier="starter")
+    q = _Query(_pay_monthly_data(cmd_picker), -5203, cmd_picker, user_id=5204)
+    _tap(db, q)
+    (edited,) = q.edits
+    assert [[t for t, _ in row] for row in _rows(edited)] == [["Pro · $49/mo"], [STARS]]
+    (url,) = [b.url for b in _url_buttons(edited)]
+    assert url.endswith("&utm_campaign=upgrade_command&utm_medium=geo"), url
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "higher"),
+    [
+        (None, None, None), (None, "starter", "starter"), ("starter", None, "starter"),
+        ("starter", "pro", "pro"), ("pro", "starter", "pro"), ("enterprise", "pro", "enterprise"),
+        ("x402", None, None), ("x402", "starter", "starter"),
+    ],
+)
+def test_the_higher_rung_is_ladder_order_with_None_lowest(
+    a: str | None, b: str | None, higher: str | None
+) -> None:
+    """A value outside the ladder ranks with None, so it can never withhold a rung."""
+    from algovault_bot.quota import higher_picker_rung
+
+    assert higher_picker_rung(a, b) == higher
 
 
 # ── swap_in_picker — pure ────────────────────────────────────────────────────
