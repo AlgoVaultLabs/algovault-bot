@@ -14,7 +14,7 @@ lapsed customer a few days longer. Only one of those is worth avoiding.
 
 from __future__ import annotations
 
-from algovault_bot.quota import FREE_TIER_DAILY_QUOTA, FREE_TIER_MONTHLY_QUOTA
+from algovault_bot.quota import FREE_TIER_DAILY_QUOTA, FREE_TIER_MONTHLY_QUOTA, Ladder, _fallback_ladder
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -445,6 +445,12 @@ def test_the_downgrade_notice_SENDS_by_default_now_that_the_copy_is_ratified(
     assert _row(db, 3)["link_downgrade_notice_at"] is not None
 
 
+def _ladder(monthly: int, daily: int) -> Ladder:
+    """The resolved ladder `compose_downgrade` now takes (review 1 F2), with the free figures the
+    pin needs. Every other rung is the pinned one; only the two free figures reach the text."""
+    return _fallback_ladder()._replace(free_monthly=monthly, free_daily=daily)
+
+
 def test_the_notice_carries_the_RATIFIED_english_string_verbatim() -> None:
     """Pins the approved wording. A wording change is a public-copy change needing fresh
     ratification, so it must fail here rather than ship quietly.
@@ -465,7 +471,7 @@ def test_the_notice_carries_the_RATIFIED_english_string_verbatim() -> None:
     # GROWTH-TG-FREE-ALLOWANCE-W1: at the pinned ladder the daily cap is NOT material (it equals
     # the monthly allowance), so the live notice is the §Copy C form — the ratified string with
     # only the daily clause removed. Both branches, all three languages: see the pins below.
-    notice = compose_downgrade(FREE_TIER_MONTHLY_QUOTA, FREE_TIER_DAILY_QUOTA, "en")
+    notice = compose_downgrade(_ladder(FREE_TIER_MONTHLY_QUOTA, FREE_TIER_DAILY_QUOTA), "en")
     assert notice.text == (
         "Your AlgoVault subscription no longer appears active, so this chat has moved back "
         f"to the free tier ({FREE_TIER_MONTHLY_QUOTA} alerts/month). "
@@ -518,7 +524,7 @@ def test_the_downgrade_notice_is_pinned_verbatim_in_both_branches(
 ) -> None:
     from algovault_bot.notices import compose_downgrade
 
-    assert compose_downgrade(monthly, daily, lang).text == expected
+    assert compose_downgrade(_ladder(monthly, daily), lang).text == expected
 
 
 @pytest.mark.parametrize("flag", ["", "1", "true", "yes", "TRUE", " ", "anything"])
@@ -583,11 +589,54 @@ def test_the_send_helper_refuses_rather_than_raising(db: Database) -> None:
         assert entitlement_drain._send_downgrade_notice(3, "en", db.path, db) is False
 
 
+# PRICING-PREPAID-FIRST-BOT-W1 review 1 F2 — the downgrade picker follows the MIRRORED lead. The
+# notice used to build its keyboard from `_fallback_ladder()`, so a producer flip of
+# `lead_interval` reached every money surface but this one. Driven through the real send path:
+# the drain resolves the ladder once, and the notice's figures AND its picker project from it.
+_DOWNGRADE_PICKER_BY_LEAD = {
+    "month": [
+        ["Starter · $9.99/mo", "Starter · $39.90/6mo"],
+        ["Pro · $49/mo", "Pro · $129/6mo"],
+        ["⭐ Pay with Stars"],
+    ],
+    "6month": [
+        ["Starter · 6 months · $39.90 ($6.65/mo)"],
+        ["Pro · 6 months · $129 ($21.50/mo)"],
+        ["Pay monthly instead"],
+        ["⭐ Pay with Stars"],
+    ],
+}
+
+
+@pytest.mark.parametrize("lead", sorted(_DOWNGRADE_PICKER_BY_LEAD))
+def test_the_downgrade_picker_follows_the_MIRRORED_lead(db: Database, lead: str) -> None:
+    db.upsert_free_tier_ladder(
+        free_monthly=FREE_TIER_MONTHLY_QUOTA, free_daily=FREE_TIER_DAILY_QUOTA,
+        starter_price_usd=9.99, starter_monthly_calls=10_000,
+        fetched_at=datetime.now(timezone.utc).isoformat(),
+        lead_interval=lead,
+    )
+    with patch("algovault_bot.broadcast.sendDM", return_value=True) as send:
+        assert entitlement_drain._send_downgrade_notice(3, "en", db.path, db) is True
+    markup = send.call_args.kwargs["reply_markup"]
+    assert [[b.text for b in row] for row in markup.inline_keyboard] == (
+        _DOWNGRADE_PICKER_BY_LEAD[lead]
+    )
+    urls = [b.url for row in markup.inline_keyboard for b in row if b.url]
+    assert urls and all("utm_campaign=link_downgraded" in u for u in urls)
+    # The ratified text is untouched by the lead: the §Copy C form at the pinned ladder.
+    assert send.call_args.args[1] == (
+        "Your AlgoVault subscription no longer appears active, so this chat has moved back "
+        f"to the free tier ({FREE_TIER_MONTHLY_QUOTA} alerts/month). "
+        "Your watchlist is unchanged. Reactivate any time — tap a plan below."
+    )
+
+
 def test_the_notice_copy_is_trilingual_and_within_300_chars() -> None:
     from algovault_bot.notices import compose_downgrade
 
     rendered = {
-        lang: compose_downgrade(FREE_TIER_MONTHLY_QUOTA, FREE_TIER_DAILY_QUOTA, lang).text
+        lang: compose_downgrade(_ladder(FREE_TIER_MONTHLY_QUOTA, FREE_TIER_DAILY_QUOTA), lang).text
         for lang in (None, "en", "id", "zh-Hans")
     }
     for lang, body in rendered.items():
@@ -597,7 +646,7 @@ def test_the_notice_copy_is_trilingual_and_within_300_chars() -> None:
         # the body must NOT carry a link at all.
         assert "algovault.com" not in body
         assert compose_downgrade(
-            FREE_TIER_MONTHLY_QUOTA, FREE_TIER_DAILY_QUOTA, lang
+            _ladder(FREE_TIER_MONTHLY_QUOTA, FREE_TIER_DAILY_QUOTA), lang
         ).markup is not None, f"{lang} must offer the reactivation buttons"
         assert "watchlist" in body.lower() or "自选" in body or "Watchlist" in body
     assert len({rendered["en"], rendered["id"], rendered["zh-Hans"]}) == 3

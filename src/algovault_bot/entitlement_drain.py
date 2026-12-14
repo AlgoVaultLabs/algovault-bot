@@ -189,8 +189,11 @@ def _send_downgrade_notice(
         # `reply_markup`; nothing here passed one, so the one message in this bot that exists to
         # win a customer back shipped its CTA as a scheme-less domain in prose. That is the tap
         # that failed for the operator on 2026-09-07 and dispatched this wave.
+        #
+        # PRICING-PREPAID-FIRST-BOT-W1 review 1 F2 — the notice takes the resolved LADDER, so its
+        # picker follows the mirrored lead and prices exactly as its figures follow the mirror.
         lad = resolve_ladder(db)
-        notice = compose_downgrade(lad.free_monthly, lad.free_daily, lang_code)
+        notice = compose_downgrade(lad, lang_code)
         return bool(
             sendDM(
                 chat_id,

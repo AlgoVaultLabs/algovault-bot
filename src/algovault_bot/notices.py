@@ -360,9 +360,7 @@ def compose_followup(
     )
 
 
-def compose_downgrade(
-    monthly_total: int, daily_total: int, lang: str | None
-) -> MoneyNotice:
+def compose_downgrade(ladder: Ladder, lang: str | None) -> MoneyNotice:
     """The DOWNGRADE notice — §Copy D. GROWTH-TG-NOTICE-COMPOSER-AND-WALL-CADENCE-W1-V2 CH2 R7c.
 
     🛑 THIS IS THE MESSAGE THAT DISPATCHED THE WAVE. On 2026-09-07 the operator received the
@@ -380,16 +378,20 @@ def compose_downgrade(
     blame, give ONE action, and say explicitly what did NOT change — a subscriber whose
     watchlist silently vanished would read this as data loss on top of a billing problem.
 
-    It takes the ladder figures rather than a `Ladder`, because its caller (the entitlement
-    drain) already resolved them for the downgrade it is applying, and re-resolving would be a
-    second read of the same mirror inside one operation.
+    It takes the `Ladder` its caller (the entitlement drain) already resolved for the downgrade
+    it is applying — re-resolving would be a second read of the same mirror inside one
+    operation — and BOTH the figures in the text and the plan picker project from that one value.
+    PRICING-PREPAID-FIRST-BOT-W1 review 1 F2: it used to take the two figures and build its
+    picker from the PINNED ladder, so the one notice that exists to win a customer back was the
+    one money surface a producer flip of `lead_interval` (or of a price) never reached. There is
+    deliberately no default ladder here: a fallback that silently stands in for the caller's is
+    exactly that defect.
 
     GROWTH-TG-FREE-ALLOWANCE-W1 (§Copy C, ratified at dispatch): the daily clause renders only
     where `messages.daily_cap_is_material`. The material branch is byte-identical to the
     2026-09-08 string; the other drops ONLY that clause, in every language.
     """
-    from .quota import _fallback_ladder
-
+    monthly_total, daily_total = ladder.free_monthly, ladder.free_daily
     if daily_cap_is_material(monthly_total, daily_total):
         text = _lang_pick(
             lang,
@@ -416,6 +418,6 @@ def compose_downgrade(
         )
     return MoneyNotice(
         text=text,
-        markup=plan_picker_kb(_fallback_ladder(), "link_downgraded", None),
+        markup=plan_picker_kb(ladder, "link_downgraded", None),
         campaign="link_downgraded",
     )
