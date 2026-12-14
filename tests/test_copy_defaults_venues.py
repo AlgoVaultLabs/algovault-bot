@@ -59,23 +59,35 @@ def test_venue_aliases_resolve() -> None:
     assert normalize_exchange("hyperliquid") == "HL"
 
 
-# ── /help Upgrade URL byte-identical (AC1) ──
+# ── /help Upgrade URL: utm bytes intact (AC1) ──
 def test_help_upgrade_is_inline_button_utm_intact() -> None:
     # TG-SCANWATCH-TF-CADENCE-W1 (B): the /help Upgrade CTA is now an inline button (no raw
-    # URL in the body); the utm-tagged signup URL is byte-identical (utm_campaign=help_message).
+    # URL in the body); the utm part of its signup URLs is byte-identical (utm_campaign=help_message).
     from algovault_bot import keyboards
     from algovault_bot.quota import _fallback_ladder
     assert "Upgrade → " not in HELP_MESSAGE
     assert f"Need more than {FREE_TIER_MONTHLY_QUOTA} alerts a month?" in HELP_MESSAGE
-    # GROWTH-TG-PLAN-PICKER-W1 R4: the single Upgrade button became the four-SKU picker. The
-    # STARTER/MONTH url — the one ~400 historical signup_attribution rows were minted with — is
-    # still byte-identical, which is the property this test has always existed to pin.
+    # GROWTH-TG-PLAN-PICKER-W1 R4: the single Upgrade button became the plan picker.
+    # PRICING-PREPAID-FIRST-BOT-W1: every link now names its period (`&interval=` right after
+    # `plan=`), and the picker leads with the published period, 6 months, with the month links
+    # one tap away behind `Pay monthly instead`. So this test no longer pins the whole URL: it
+    # pins the UTM PART, `&utm_source=tg_bot&utm_campaign=help_message`, byte-equal to the URL
+    # the ~400 historical signup_attribution rows were minted with.
     kb = keyboards.plan_picker_kb(_fallback_ladder(), "help_message")
     assert kb is not None
     urls = [b.url for row in kb.inline_keyboard for b in row]
     assert (
-        "https://api.algovault.com/signup?plan=starter&utm_source=tg_bot&utm_campaign=help_message"
+        "https://api.algovault.com/signup?plan=starter&interval=6month"
+        "&utm_source=tg_bot&utm_campaign=help_message"
         in urls
+    )
+    monthly = keyboards.plan_picker_monthly_kb(_fallback_ladder(), "help_message")
+    assert monthly is not None
+    monthly_urls = [b.url for row in monthly.inline_keyboard for b in row]
+    assert (
+        "https://api.algovault.com/signup?plan=starter&interval=month"
+        "&utm_source=tg_bot&utm_campaign=help_message"
+        in monthly_urls
     )
 
 

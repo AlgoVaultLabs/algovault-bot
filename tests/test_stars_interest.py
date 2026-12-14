@@ -52,13 +52,18 @@ def _stars_line(db: Database) -> str:
 
 
 def test_the_star_row_is_last_on_the_full_picker() -> None:
+    # PRICING-PREPAID-FIRST-BOT-W1: the pinned lead is `6month`, so the fallback ladder renders
+    # the 6-month-led picker (the approved copy). The ⭐ row is still last, label and callback
+    # unchanged.
     kb = keyboards.plan_picker_kb(_fallback_ladder(), "upgrade_command")
     assert kb is not None
     assert _rows(kb) == [
-        ["Starter · $9.99/mo", "Starter · $39.90/6mo"],
-        ["Pro · $49/mo", "Pro · $129/6mo"],
+        ["Starter · 6 months · $39.90 ($6.65/mo)"],
+        ["Pro · 6 months · $129 ($21.50/mo)"],
+        ["Pay monthly instead"],
         [STARS_LABEL],
     ]
+    assert kb.inline_keyboard[-1][0].callback_data == "stars:interest:upgrade_command"
 
 
 def test_the_star_row_rides_the_PRO_ONLY_picker_too() -> None:
@@ -66,7 +71,12 @@ def test_the_star_row_rides_the_PRO_ONLY_picker_too() -> None:
     already proved they will pay, naming the rail they would rather pay on."""
     kb = keyboards.plan_picker_kb(_fallback_ladder(), "plan_wall", above_tier="starter")
     assert kb is not None
-    assert _rows(kb) == [["Pro · $49/mo", "Pro · $129/6mo"], [STARS_LABEL]]
+    assert _rows(kb) == [
+        ["Pro · 6 months · $129 ($21.50/mo)"],
+        ["Pay monthly instead"],
+        [STARS_LABEL],
+    ]
+    assert kb.inline_keyboard[-1][0].callback_data == "stars:interest:plan_wall"
 
 
 @pytest.mark.parametrize("tier", ["pro", "enterprise"])
