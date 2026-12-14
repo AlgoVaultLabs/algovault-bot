@@ -277,6 +277,9 @@ def test_every_picker_callback_routes_to_exactly_one_handler(tmp_db):
     for data in (
         rp.encode_watch_rm("BTC", "4h", "BINANCE", 0), "rmwp:1",
         rp.encode_scan_rm(20, "15m", "BINGX", "nfr", 0), "rmsp:0", "rmsa:yes", "rmsa:cancel",
+        # PRICING-PREPAID-FIRST-BOT-W1 — the plan picker's two callbacks, in both payload shapes.
+        "plans:monthly", "plans:monthly:upgrade_command",
+        "stars:interest", "stars:interest:upgrade_command",
     ):
         assert data is not None
         hits = [h for h in cbs if h.pattern.match(data)]

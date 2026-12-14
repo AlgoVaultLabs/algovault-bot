@@ -15,17 +15,21 @@ collide with the existing `bw:`/`uwa:`/`wb:`/`sw:`/`unlock:` handlers:
                                   Telegram-Stars checkout (`GROWTH-TG-STARS-CHECKOUT-W1`);
                                   `interest` is its first and, until that wave ships, only
                                   member. It takes NO payment — see `plan_picker_kb`.
+  - ``plans:*`` plan picker      — ``plans:monthly[:<campaign>]``, the `Pay monthly instead`
+                                  swap (PRICING-PREPAID-FIRST-BOT-W1). It takes NO payment and
+                                  opens no URL — it edits the tapped message's keyboard.
 
 The step grids take a ``prefix`` so the Watch (``wz``) and Scan (``scn``) wizards
 reuse the SAME TF/exchange builders (single-derivation — no duplicate arrays).
 """
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Final
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from .messages import SignupPlan, _usd, plan_signup_url
+from .messages import SIGNUP_BASE, SignupInterval, SignupPlan, _usd, plan_signup_url
 from .validators import (
     EXCHANGE_DISPLAY_ORDER,
     EXCHANGES,
@@ -112,6 +116,47 @@ def _stars_interest_row(campaign: str) -> list[InlineKeyboardButton]:
     return [InlineKeyboardButton("⭐ Pay with Stars", callback_data=data)]
 
 
+#: PRICING-PREPAID-FIRST-BOT-W1 — the `Pay monthly instead` button under a 6-month-led picker. A
+#: CALLBACK, never a URL: the tap swaps the SAME message's keyboard for `plan_picker_monthly_kb`
+#: (`handlers._on_pay_monthly`) and leaves its text alone. The campaign rides after the second
+#: colon exactly as on the ⭐ row, and is DROPPED, never truncated, when it would not fit.
+PAY_MONTHLY_LABEL: Final = "Pay monthly instead"
+PAY_MONTHLY_CB: Final = "plans:monthly"
+#: The ONE route for that payload — `handlers.register_handlers` registers exactly this, and
+#: `_pay_monthly_row` emits a campaign suffix only when the suffixed payload matches it, so the
+#: builder can never mint a tap the router would silently swallow. Group 1 is the campaign.
+PAY_MONTHLY_PATTERN: Final = rf"^{PAY_MONTHLY_CB}(?::([A-Za-z0-9_]{{1,40}}))?$"
+#: The prepay term, in months — what `6month` names. Both the `6 months` label and the per-month
+#: figure (the 6-month total ÷ this) read it, so the two can never disagree about the term.
+_PREPAY_TERM_MONTHS: Final = 6
+
+
+def _pay_monthly_row(campaign: str) -> list[InlineKeyboardButton]:
+    """The `Pay monthly instead` row. The campaign suffix is kept only when the payload both fits
+    Telegram's 64 bytes AND matches `PAY_MONTHLY_PATTERN`; otherwise the bare payload, which the
+    router still matches (the handler then has no campaign to tag a URL with, and refuses)."""
+    data = f"{PAY_MONTHLY_CB}:{campaign}"
+    if len(data.encode()) > _CALLBACK_DATA_MAX_BYTES or not re.match(PAY_MONTHLY_PATTERN, data):
+        data = PAY_MONTHLY_CB
+    return [InlineKeyboardButton(PAY_MONTHLY_LABEL, callback_data=data)]
+
+
+def _sku_button(
+    plan: SignupPlan,
+    interval: SignupInterval,
+    label: str,
+    campaign: str,
+    source: str | None,
+) -> InlineKeyboardButton:
+    """One SKU button: its label and the URL that names the same plan and the same period."""
+    return InlineKeyboardButton(label, url=plan_signup_url(plan, interval, campaign, source))
+
+
+def _monthly_label(plan_label: str, monthly: float) -> str:
+    """`Starter · $9.99/mo` — the month term, as both the latent 2×2 and the monthly picker say it."""
+    return f"{plan_label} · {_usd(monthly)}/mo"
+
+
 def plan_picker_kb(
     ladder: Ladder,
     campaign: str,
@@ -121,30 +166,37 @@ def plan_picker_kb(
 ) -> InlineKeyboardMarkup | None:
     """THE one builder every money CTA in this bot calls. GROWTH-TG-PLAN-PICKER-W1 R3.
 
-    Replaces `upgrade_button` / `upgrade_markup`, which offered a SINGLE SKU: a walled user saw
-    one price and never learned the ladder existed. Four SKUs, two rows::
+    PRICING-PREPAID-FIRST-BOT-W1 — THE PICKER FOLLOWS THE PUBLISHED LEAD (`ladder.lead_interval`,
+    the period AlgoVault's own pages offer first). Top to bottom, one button per row:
 
-        [ Starter · $9.99/mo ]   [ Starter · $39.90/6mo ]
-        [ Pro · $49/mo ]         [ Pro · $129/6mo ]
+        lead '6month'  [ Starter · 6 months · $39.90 ($6.65/mo) ]   -> plan=starter&interval=6month
+                       [ Pro · 6 months · $129 ($21.50/mo) ]        -> plan=pro&interval=6month
+                       [ Pay monthly instead ]                      -> callback, swaps in
+                                                                       `plan_picker_monthly_kb`
+                       [ ⭐ Pay with Stars ]                         -> unchanged, last
 
-    🛑 RAIL-AGNOSTIC BY CONSTRUCTION, and that is the point rather than a nicety. One ROW per
-    plan, one COLUMN per term, so a new rail costs a row or a column and never a second copy of
-    the ladder — measured: `GROWTH-TG-STARS-DEMAND-PROBE-W1` added its whole surface as the
-    single ⭐ row below, changing no label, no URL and no branch. (That wave also corrects this
-    docstring's original guess that Stars would arrive as a COLUMN; it arrived as a ROW, because
-    a demand probe is not a term of a plan.) The old single-SKU builders were DELETED rather than
-    left beside this one for the same reason: two builders is how two surfaces end up
-    disagreeing about what we sell.
+        lead 'month'   the pre-wave 2×2 — one ROW per plan, one COLUMN per term — and ⭐ last:
+                       [ Starter · $9.99/mo ]   [ Starter · $39.90/6mo ]
+                       [ Pro · $49/mo ]         [ Pro · $129/6mo ]
+
+    The per-month figure on a 6-month label is the 6-month total ÷ 6. Every link names its period
+    (`messages.plan_signup_url`), so a label can never offer one term while its URL bills another.
+
+    🛑 RAIL-AGNOSTIC BY CONSTRUCTION, and that is the point rather than a nicety: a new rail costs
+    a row and never a second copy of the ladder — measured: `GROWTH-TG-STARS-DEMAND-PROBE-W1`
+    added its whole surface as the single ⭐ row, changing no label, no URL and no branch. The old
+    single-SKU builders were DELETED rather than left beside this one for the same reason: two
+    builders is how two surfaces end up disagreeing about what we sell.
 
     🛑 NO FIGURE IS TYPED HERE. Every label renders through `_usd` from the `ladder` argument,
     which `quota.resolve_ladder` derives from the server's published ladder with pinned per-field
-    fallbacks that SERVE. Move a price in `plans.ts` and every button follows within one drain
-    cycle, with no bot deploy.
+    fallbacks that SERVE. Move a price — or the lead — in `plans.ts` and every button follows
+    within one drain cycle, with no bot deploy.
 
     `above_tier` is the caller's EFFECTIVE tier (`quota.QuotaState.effective_tier.tier`) or None:
 
-        None                 -> both rows (a free or unlinked chat)
-        'starter'            -> the Pro row only — never sell someone the plan they have
+        None                 -> both plans (a free or unlinked chat)
+        'starter'            -> Pro only — never sell someone the plan they have
         'pro' | 'enterprise' -> None. There is no self-serve rung above Pro, and a button that
                                 leads nowhere is worse than no button; the CALLER sends text
                                 only, and `messages.plan_picker_text` returns the ratified
@@ -153,30 +205,113 @@ def plan_picker_kb(
     PURE — no DB, no network, no clock (this module's contract; see the header). The caller
     resolves the ladder and passes it in.
     """
-
-    def row(
-        plan: SignupPlan, label: str, monthly: float, six_month: float
-    ) -> list[InlineKeyboardButton]:
-        return [
-            InlineKeyboardButton(
-                f"{label} · {_usd(monthly)}/mo",
-                url=plan_signup_url(plan, "month", campaign, source),
-            ),
-            InlineKeyboardButton(
-                f"{label} · {_usd(six_month)}/6mo",
-                url=plan_signup_url(plan, "6month", campaign, source),
-            ),
-        ]
-
     if above_tier in ("pro", "enterprise"):
         return None
-    pro = row("pro", "Pro", ladder.pro_price_usd, ladder.pro_price_usd_6month)
-    if above_tier == "starter":
-        return InlineKeyboardMarkup([pro, _stars_interest_row(campaign)])
-    starter = row(
-        "starter", "Starter", ladder.starter_price_usd, ladder.starter_price_usd_6month
-    )
-    return InlineKeyboardMarkup([starter, pro, _stars_interest_row(campaign)])
+    # (plan, label, monthly price, 6-month total) — Starter first, and absent for a Starter.
+    plans: list[tuple[SignupPlan, str, float, float]] = [
+        ("pro", "Pro", ladder.pro_price_usd, ladder.pro_price_usd_6month)
+    ]
+    if above_tier != "starter":
+        plans.insert(
+            0,
+            ("starter", "Starter", ladder.starter_price_usd, ladder.starter_price_usd_6month),
+        )
+    rows: list[list[InlineKeyboardButton]]
+    if ladder.lead_interval == "month":
+        rows = [
+            [
+                _sku_button(plan, "month", _monthly_label(label, monthly), campaign, source),
+                _sku_button(
+                    plan, "6month", f"{label} · {_usd(six_month)}/6mo", campaign, source
+                ),
+            ]
+            for plan, label, monthly, six_month in plans
+        ]
+    else:
+        rows = [
+            [
+                _sku_button(
+                    plan,
+                    "6month",
+                    f"{label} · {_PREPAY_TERM_MONTHS} months · {_usd(six_month)}"
+                    f" ({_usd(six_month / _PREPAY_TERM_MONTHS)}/mo)",
+                    campaign,
+                    source,
+                )
+            ]
+            for plan, label, _monthly, six_month in plans
+        ]
+        rows.append(_pay_monthly_row(campaign))
+    rows.append(_stars_interest_row(campaign))
+    return InlineKeyboardMarkup(rows)
+
+
+def plan_picker_monthly_kb(
+    ladder: Ladder,
+    campaign: str,
+    source: str | None = None,
+    *,
+    above_tier: str | None = None,
+) -> InlineKeyboardMarkup | None:
+    """The picker `Pay monthly instead` swaps in — PRICING-PREPAID-FIRST-BOT-W1.
+
+    One month button per row, each `interval=month`, then the ⭐ row, unchanged and last::
+
+        [ Starter · $9.99/mo ]
+        [ Pro · $49/mo ]
+        [ ⭐ Pay with Stars ]
+
+    It does not read `ladder.lead_interval`: a tap on an older message must still get the monthly
+    picker after the lead flips. `above_tier` and `None` behave exactly as in `plan_picker_kb`.
+    PURE, like everything in this module.
+    """
+    if above_tier in ("pro", "enterprise"):
+        return None
+    rows = [
+        [_sku_button("pro", "month", _monthly_label("Pro", ladder.pro_price_usd), campaign, source)]
+    ]
+    if above_tier != "starter":
+        rows.insert(0, [_sku_button(
+            "starter", "month", _monthly_label("Starter", ladder.starter_price_usd),
+            campaign, source,
+        )])
+    rows.append(_stars_interest_row(campaign))
+    return InlineKeyboardMarkup(rows)
+
+
+def _is_picker_row(row: tuple[InlineKeyboardButton, ...]) -> bool:
+    """A row the plan picker renders: a checkout URL, the `Pay monthly instead` swap or the ⭐ row."""
+    for b in row:
+        if b.url is not None and b.url.startswith(f"{SIGNUP_BASE}?"):
+            return True
+        data = b.callback_data if isinstance(b.callback_data, str) else ""
+        if any(data == cb or data.startswith(f"{cb}:") for cb in (PAY_MONTHLY_CB, STARS_INTEREST_CB)):
+            return True
+    return False
+
+
+def swap_in_picker(
+    current: InlineKeyboardMarkup | None, picker: InlineKeyboardMarkup | None
+) -> InlineKeyboardMarkup | None:
+    """The tapped message's keyboard with its plan-picker rows replaced by `picker`.
+
+    Every row that is NOT the picker's stays where it was — the 🔑 Sign In row `with_signin_row`
+    puts above /help's picker is the live case — and `picker` takes the place of the first picker
+    row. `current` None (a message we cannot read) yields `picker` alone; a None result means the
+    message ends with no keyboard at all, the same "no buttons" `plan_picker_kb` returns at the top
+    of the ladder. PURE.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    placed = False
+    for row in current.inline_keyboard if current is not None else ():
+        if not _is_picker_row(row):
+            rows.append(list(row))
+        elif not placed:
+            rows.extend(list(r) for r in (picker.inline_keyboard if picker is not None else ()))
+            placed = True
+    if not placed and picker is not None:
+        rows.extend(list(r) for r in picker.inline_keyboard)
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 #: TG-SIGNIN-W1 — the 🔑 Sign In button. A CALLBACK in the menu namespace, never a URL: the tap

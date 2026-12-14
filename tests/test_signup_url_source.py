@@ -211,23 +211,35 @@ def test_plan_picker_threads_source_into_every_button():
     The property is unchanged and now has four times the surface: EVERY button, not just the
     one, must carry the acquisition channel, and omitting the source must leave every url
     byte-identical to the untagged form.
+
+    PRICING-PREPAID-FIRST-BOT-W1: the picker follows the published lead, so the property is
+    asserted over EVERY rendering a buyer can reach — the 6-month-led picker (the pinned lead),
+    the month-led 2×2, and the monthly picker `Pay monthly instead` swaps in.
     """
     from algovault_bot.quota import _fallback_ladder
 
-    kb = keyboards.plan_picker_kb(_fallback_ladder(), "help_message", "geo")
-    assert kb is not None
-    # url-bearing buttons only: the ⭐ demand-probe row added by
-    # GROWTH-TG-STARS-DEMAND-PROBE-W1 is a callback, and carries no utm because it goes nowhere.
-    urls = [b.url for row in kb.inline_keyboard for b in row if b.url]
-    assert len(urls) == 4
-    for u in urls:
-        assert u.startswith("https://")
-        assert "utm_campaign=help_message" in u and "utm_medium=geo" in u
-    kb0 = keyboards.plan_picker_kb(_fallback_ladder(), "help_message")
-    assert kb0 is not None
-    assert all(
-        "utm_medium" not in b.url for row in kb0.inline_keyboard for b in row if b.url
-    )
+    six_led = _fallback_ladder()
+    month_led = six_led._replace(lead_interval="month")
+    for build, ladder, n_urls in (
+        (keyboards.plan_picker_kb, six_led, 2),
+        (keyboards.plan_picker_kb, month_led, 4),
+        (keyboards.plan_picker_monthly_kb, six_led, 2),
+    ):
+        kb = build(ladder, "help_message", "geo")
+        assert kb is not None
+        # url-bearing buttons only: the ⭐ demand-probe row added by
+        # GROWTH-TG-STARS-DEMAND-PROBE-W1 and `Pay monthly instead` are callbacks, and carry no
+        # utm because they go nowhere.
+        urls = [b.url for row in kb.inline_keyboard for b in row if b.url]
+        assert len(urls) == n_urls
+        for u in urls:
+            assert u.startswith("https://")
+            assert "utm_campaign=help_message" in u and "utm_medium=geo" in u
+        kb0 = build(ladder, "help_message")
+        assert kb0 is not None
+        assert all(
+            "utm_medium" not in b.url for row in kb0.inline_keyboard for b in row if b.url
+        )
 
 
 def test_composed_notices_carry_no_utm_medium_without_a_source():

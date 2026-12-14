@@ -25,6 +25,7 @@ from algovault_bot import keyboards, messages
 from algovault_bot.db import Database
 from algovault_bot.handlers import register_handlers
 from algovault_bot.quota import (
+    LEAD_INTERVAL,
     PRO_DAILY_CALLS,
     PRO_MONTHLY_CALLS,
     PRO_PRICE_6MONTH_USD,
@@ -85,6 +86,26 @@ def _sku_rows(kb) -> list[int]:  # noqa: ANN001
     assert widths[-1] == 1, f"the ⭐ probe row must be last and alone: {widths}"
     assert kb.inline_keyboard[-1][0].callback_data.startswith("stars:interest")
     return widths[:-1]
+
+
+# PRICING-PREPAID-FIRST-BOT-W1 — the pinned lead is `6month`, so every picker below that renders
+# from the FALLBACK ladder (or a mirror row with no `lead_interval`) is the 6-month-led layout:
+# one SKU per row, then `Pay monthly instead`, then ⭐. Its full contract is pinned in
+# `tests/test_plan_picker_lead.py`; here it is only the shape these surfaces must carry.
+SIX_LED_FULL = [1, 1, 1]       # Starter 6mo · Pro 6mo · Pay monthly instead
+SIX_LED_PRO_ONLY = [1, 1]      # Pro 6mo · Pay monthly instead
+
+
+def _six_label(plan_label: str, total: float) -> str:
+    """A 6-month-led label, derived from the total exactly as the approved copy states it."""
+    return f"{plan_label} · 6 months · {messages._usd(total)} ({messages._usd(total / 6)}/mo)"
+
+
+def _pay_monthly_cb(kb) -> str:  # noqa: ANN001
+    """The `Pay monthly instead` row's payload — the row right above the ⭐ row."""
+    (button,) = kb.inline_keyboard[-2]
+    assert button.text == keyboards.PAY_MONTHLY_LABEL and button.url is None
+    return button.callback_data
 
 
 # ── (a) four buttons, exact labels, exact URLs ───────────────────────────────
@@ -193,16 +214,24 @@ def db(tmp_path: Path) -> Database:
 
 
 def test_an_unmirrored_db_serves_the_pinned_ladder(db: Database) -> None:
-    """The fallback SERVES. A ladder we could not read is never a reason to render nothing."""
+    """The fallback SERVES. A ladder we could not read is never a reason to render nothing.
+
+    PRICING-PREPAID-FIRST-BOT-W1: the pinned ladder includes the pinned LEAD, so it renders the
+    6-month-led picker; the month prices it no longer shows up front are one tap away."""
     lad = resolve_ladder(db)
     assert lad.source == "fallback"
+    assert lad.lead_interval == LEAD_INTERVAL == "6month"
     kb = keyboards.plan_picker_kb(lad, "upgrade_command")
     assert kb is not None
     assert _labels(kb) == [
+        _six_label("Starter", STARTER_PRICE_6MONTH_USD),
+        _six_label("Pro", PRO_PRICE_6MONTH_USD),
+    ]
+    monthly = keyboards.plan_picker_monthly_kb(lad, "upgrade_command")
+    assert monthly is not None
+    assert _labels(monthly) == [
         f"Starter · {messages._usd(STARTER_PRICE_USD)}/mo",
-        f"Starter · {messages._usd(STARTER_PRICE_6MONTH_USD)}/6mo",
         f"Pro · {messages._usd(PRO_PRICE_USD)}/mo",
-        f"Pro · {messages._usd(PRO_PRICE_6MONTH_USD)}/6mo",
     ]
     body = messages.plan_picker_text(lad)
     assert f"{STARTER_MONTHLY_CALLS:,} alerts/mo · {STARTER_DAILY_CALLS:,}/day" in body
@@ -263,10 +292,13 @@ def test_a_pre_prepay_mirror_row_degrades_per_field_to_the_pinned_total(db: Data
     assert lad.pro_price_usd_6month == PRO_PRICE_6MONTH_USD
     # ...while everything the row DID carry is still mirrored — degradation is per FIELD.
     assert lad.starter_price_usd == 77.0 and lad.pro_monthly_calls == 40404
+    # PRICING-PREPAID-FIRST-BOT-W1: the row carries no `lead_interval` either (a pre-wave row),
+    # so the lead degrades per field to the pin too, and the Starter total leads the picker.
+    assert lad.lead_interval == LEAD_INTERVAL
     kb = keyboards.plan_picker_kb(lad, "upgrade_command")
     assert kb is not None
     assert "$0" not in " ".join(_labels(kb))
-    assert _labels(kb)[1] == f"Starter · {messages._usd(STARTER_PRICE_6MONTH_USD)}/6mo"
+    assert _labels(kb)[0] == _six_label("Starter", STARTER_PRICE_6MONTH_USD)
 
 
 # ── (e) the wall notice carries the picker ───────────────────────────────────
@@ -312,8 +344,9 @@ def test_the_free_wall_carries_the_full_picker(tmp_path: Path) -> None:
     consume_quota(db, 1, resolve_ladder(db).free_monthly)
     text, markup = _capture_wall(db, 1)
     assert markup is not None, "the free wall must carry the picker"
-    assert _sku_rows(markup) == [2, 2]
+    assert _sku_rows(markup) == SIX_LED_FULL
     assert all("utm_campaign=quota_exhausted_push" in u for u in _urls(markup))
+    assert _pay_monthly_cb(markup) == "plans:monthly:quota_exhausted_push"
     # The ≤300-char BODY is unchanged — this wave attached a keyboard, it did not rewrite copy.
     assert len(text) <= 300
 
@@ -340,7 +373,7 @@ def test_a_walled_STARTER_is_offered_pro_only(tmp_path: Path) -> None:
     )
     _text, markup = _capture_wall(db, 2)
     assert markup is not None, "a walled Starter must be offered the rung above them"
-    assert _sku_rows(markup) == [2]
+    assert _sku_rows(markup) == SIX_LED_PRO_ONLY
     assert all("plan=pro" in u for u in _urls(markup))
     assert all("utm_campaign=plan_wall" in u for u in _urls(markup))
 
@@ -468,7 +501,7 @@ def test_mnu_help_now_carries_the_picker_too(db: Database) -> None:
     assert markup is not None
     assert all("utm_campaign=help_message" in u for u in _urls(markup))
     # TG-SIGNIN-W1: the same 🔑 Sign In row as the typed /help, above the same picker.
-    assert _sku_rows(_without_signin_row(markup)) == [2, 2]
+    assert _sku_rows(_without_signin_row(markup)) == SIX_LED_FULL
 
 
 def _without_signin_row(kb):  # noqa: ANN001
@@ -486,7 +519,7 @@ def test_the_help_command_carries_the_picker(db: Database) -> None:
     asyncio.run(_command(db, "help")(upd, SimpleNamespace(args=[], user_data={})))
     _text, markup = upd.message.replies[0]
     assert markup is not None
-    assert _sku_rows(_without_signin_row(markup)) == [2, 2]
+    assert _sku_rows(_without_signin_row(markup)) == SIX_LED_FULL
     assert all("utm_campaign=help_message" in u for u in _urls(markup))
 
 
@@ -587,7 +620,7 @@ def test_a_LAPSED_link_is_offered_the_FULL_ladder(db: Database) -> None:
     kb = keyboards.plan_picker_kb(resolve_ladder(db), "upgrade_command",
                                   above_tier=picker_above_tier(state))
     assert kb is not None
-    assert _sku_rows(kb) == [2, 2], "a lapsed link must see all four SKUs"
+    assert _sku_rows(kb) == SIX_LED_FULL, "a lapsed link must see both plans"
     assert any("plan=starter" in u for u in _urls(kb))
 
 

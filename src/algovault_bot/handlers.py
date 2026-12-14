@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 from typing import Sequence
 
@@ -1858,6 +1859,49 @@ def register_handlers(app: Application, db: Database) -> None:
             return
         log_alert_event("tg_stars_interest", chat_id=u.id, lang_code=u.language_code)
 
+    async def _on_pay_monthly(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """`Pay monthly instead` — PRICING-PREPAID-FIRST-BOT-W1.
+
+        Swaps the tapped message's plan picker for `keyboards.plan_picker_monthly_kb`. The TEXT
+        stays: this edits the keyboard only, and every row that is not the picker's (the 🔑 Sign
+        In row above /help's picker) stays where it was (`keyboards.swap_in_picker`).
+
+        🛑 ONLY THE CAMPAIGN COMES FROM THE CALLBACK DATA. `above_tier` and the utm_medium source
+        are recomputed from the chat's own state, exactly as the surface that rendered the picker
+        computed them, so a tap can never sell a rung the chat already holds or mis-tag a channel.
+        Both reads are the fail-soft helpers every picker surface uses.
+
+        Refuses, never throws: no campaign (it did not fit the payload) means no truthful
+        utm_campaign, so the message is left as it is; a failed edit (e.g. a second tap, "message
+        is not modified") is logged and dropped.
+        """
+        q = update.callback_query
+        if q is None or q.data is None:
+            return
+        await q.answer()
+        match = re.match(keyboards.PAY_MONTHLY_PATTERN, q.data)
+        campaign = match.group(1) if match else None
+        chat = update.effective_chat
+        cid = chat.id if chat is not None else (q.from_user.id if q.from_user else 0)
+        if not campaign:
+            log.warning(
+                '{"event": "pay_monthly_without_campaign", "chat_id": %d, "data": %s}',
+                cid, json.dumps(q.data),
+            )
+            return
+        monthly = keyboards.plan_picker_monthly_kb(
+            resolve_ladder(db), campaign,
+            _acquisition_source_or_none(cid),
+            above_tier=_picker_above_tier(cid),
+        )
+        current = q.message.reply_markup if isinstance(q.message, Message) else None
+        try:
+            await q.edit_message_reply_markup(
+                reply_markup=keyboards.swap_in_picker(current, monthly)
+            )
+        except Exception as e:  # noqa: BLE001 — e.g. "message is not modified"; log + drop
+            log.warning("pay-monthly edit failed chat_id=%s err=%s", cid, e)
+
     async def _upgrade(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         """`/upgrade` — the plan picker as a first-class command. GROWTH-TG-PLAN-PICKER-W1 R4.
 
@@ -2184,6 +2228,9 @@ def register_handlers(app: Application, db: Database) -> None:
     # `stars:` namespace, deliberately not folded into the mnu:* router: that router maps
     # buttons to EXISTING text handlers, and this one writes a row and answers a toast.
     app.add_handler(CallbackQueryHandler(_on_stars_interest, pattern=r"^stars:interest(?::[A-Za-z0-9_]{1,40})?$"))
+    # PRICING-PREPAID-FIRST-BOT-W1 — `Pay monthly instead` swaps in the monthly picker. Its own
+    # `plans:` namespace, routed by the ONE pattern the builder also checks its payload against.
+    app.add_handler(CallbackQueryHandler(_on_pay_monthly, pattern=keyboards.PAY_MONTHLY_PATTERN))
     app.add_handler(CommandHandler("referral", _referral))
     # TG-BUTTON-UX-W1 (C4): /menu re-renders the inline menu; the mnu:* router serves the
     # menu buttons mapping to existing handlers (Watch/Scan are the wizards' own entry_points).
