@@ -31,7 +31,31 @@ L4b, which fails a ladder-shaped run of numbers in a comment for the same reason
 """
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, Literal, cast, get_args
+
+#: PRICING-PREPAID-FIRST-BOT-W1 — the two paid periods a bot paid link can name, spelled as
+#: signal-MCP's `plans.ts` `BillingInterval` spells them. ONE definition: `messages.SignupInterval`
+#: is this alias, and `billing_interval` below is the one test of membership in it.
+BillingInterval = Literal["month", "6month"]
+#: The paid period the plan picker LEADS with when the mirror cannot say — no row, a stale row,
+#: a NULL column, or a value outside `BillingInterval`. The published `lead_interval` at ship time
+#: (`GET /api/plans/public`, read 2026-12-14). Like every constant here it is a fallback that
+#: SERVES, never the answer: the live value is `free_tier_ladder.lead_interval`.
+LEAD_INTERVAL: Final[BillingInterval] = "6month"
+
+
+def billing_interval(value: object) -> BillingInterval | None:
+    """`value` when it names one of the `BillingInterval` terms exactly, else None.
+
+    The ONE derivation of "is this a period the bot can sell?" — PRICING-PREPAID-FIRST-BOT-W1.
+    Both trust boundaries project from it: `ladder_client.parse_ladder` (the network body → the
+    mirror, None writes NULL) and `quota.resolve_ladder` (the mirror → the picker, None serves
+    `LEAD_INTERVAL`). A future term, a wrong case or a non-string is None: refuse, never throw.
+    Stdlib only, so this module stays the leaf both sides of the `quota` -> `messages` edge read.
+    """
+    if isinstance(value, str) and value in get_args(BillingInterval):
+        return cast(BillingInterval, value)  # the membership test above is the narrowing
+    return None
 
 #: Starter's per-UTC-day cap.
 STARTER_DAILY_CALLS: Final = 1_000

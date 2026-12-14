@@ -8,13 +8,17 @@ the fallback ladder for no reason. That is pinned below with a fixture carrying 
 from __future__ import annotations
 
 import os
+from unittest.mock import patch
 
 import pytest
 
+from algovault_bot import entitlement_drain
+from algovault_bot.db import Database
 from algovault_bot.ladder_client import ladder_url, parse_ladder
 from algovault_bot.quota import (
     FREE_TIER_DAILY_QUOTA,
     FREE_TIER_MONTHLY_QUOTA,
+    LEAD_INTERVAL,
     PRO_DAILY_CALLS,
     PRO_MONTHLY_CALLS,
     PRO_PRICE_6MONTH_USD,
@@ -23,6 +27,8 @@ from algovault_bot.quota import (
     STARTER_MONTHLY_CALLS,
     STARTER_PRICE_6MONTH_USD,
     STARTER_PRICE_USD,
+    _fallback_ladder,
+    resolve_ladder,
 )
 
 _CTA = {
@@ -32,11 +38,35 @@ _CTA = {
     "docs": "https://algovault.com/docs.html",
 }
 
-#: The live response, captured verbatim 2026-10-09T07:53:31Z (cache-busted) from production after
-#: GROWTH-TG-FREE-ALLOWANCE-W1 CH1 (signal `0b1ea5d0`) added `free.telegram` — the bot's OWN
-#: allowance, beside the API pair it used to read.
-#: Contract: audits/api-plans-public-shape-snapshot-2026-10-09.json (signal-MCP).
+#: The live response, captured verbatim 2026-12-14T13:32:50Z (cache-busted) from production after
+#: PRICING-PREPAID-FIRST-W1 (signal `b6ea6a3e`) added the top-level `lead_interval` — the paid
+#: period AlgoVault's own pages offer first, which the bot's plan picker now follows. It also
+#: carries `free.keyless`, a key the bot does not read and must ignore.
 LIVE_BODY = {
+    "free": {"monthly_calls": 200, "daily_calls": 100,
+             "telegram": {"monthly_alerts": 100, "daily_alerts": 100},
+             "keyless": {"monthly_calls": 20}},
+    "tiers": [
+        {"id": "starter", "label": "Starter", "monthly_calls": 10000,
+         "daily_calls": 1000, "price_usd": 9.99, "price_usd_6month": 39.9},
+        {"id": "pro", "label": "Pro", "monthly_calls": 100000,
+         "daily_calls": 10000, "price_usd": 49, "price_usd_6month": 129},
+        {"id": "enterprise", "label": "Enterprise", "monthly_calls": None,
+         "daily_calls": None, "price_usd": None, "price_usd_6month": None},
+    ],
+    "lead_interval": "6month",
+    "generated_at": "2026-12-14T13:32:50.495Z",
+    "_algovault": _CTA,
+}
+
+#: The response as it was BEFORE PRICING-PREPAID-FIRST-W1 — captured verbatim 2026-10-09T07:53:31Z
+#: (cache-busted) after GROWTH-TG-FREE-ALLOWANCE-W1 CH1 (signal `0b1ea5d0`) added `free.telegram`.
+#: Contract: audits/api-plans-public-shape-snapshot-2026-10-09.json (signal-MCP).
+#:
+#: 🛑 The DEPLOY-ORDER fixture for the lead period: it carries no `lead_interval`, which is what an
+#: older (or rolled-back) server publishes. It must still parse WHOLE, with `lead_interval` None —
+#: the drain writes NULL and the picker serves the pinned `LEAD_INTERVAL`.
+PRE_LEAD_BODY = {
     "free": {"monthly_calls": 200, "daily_calls": 100,
              "telegram": {"monthly_alerts": 100, "daily_alerts": 100}},
     "tiers": [
@@ -93,20 +123,125 @@ PRE_PREPAY_BODY = {
 }
 
 
+#: What both captured bodies mirror, apart from the lead period. ONE literal, so the old-body and
+#: new-body assertions below cannot drift apart on a field neither of them is about.
+_MIRRORED_RUNGS = {
+    "free_monthly": 100,
+    "free_daily": 100,
+    "starter_price_usd": 9.99,
+    "starter_monthly_calls": 10000,
+    "starter_daily_calls": 1000,
+    "starter_price_usd_6month": 39.9,
+    "pro_price_usd": 49.0,
+    "pro_monthly_calls": 100000,
+    "pro_daily_calls": 10000,
+    "pro_price_usd_6month": 129.0,
+}
+
+
 def test_parses_the_live_response() -> None:
     out = parse_ladder(LIVE_BODY)
-    assert out == {
-        "free_monthly": 100,
-        "free_daily": 100,
-        "starter_price_usd": 9.99,
-        "starter_monthly_calls": 10000,
-        "starter_daily_calls": 1000,
-        "starter_price_usd_6month": 39.9,
-        "pro_price_usd": 49.0,
-        "pro_monthly_calls": 100000,
-        "pro_daily_calls": 10000,
-        "pro_price_usd_6month": 129.0,
+    assert out == {**_MIRRORED_RUNGS, "lead_interval": "6month"}
+
+
+# ── PRICING-PREPAID-FIRST-BOT-W1 — the published lead period ─────────────────────────────────
+
+
+def test_the_pre_lead_body_still_parses_whole_with_the_lead_absent() -> None:
+    """AC 1.3, old body: everything it carried still mirrors; the lead period reads ABSENT."""
+    assert parse_ladder(PRE_LEAD_BODY) == {**_MIRRORED_RUNGS, "lead_interval": None}
+
+
+def test_a_published_month_lead_parses_to_month() -> None:
+    assert parse_ladder({**LIVE_BODY, "lead_interval": "month"}) == {
+        **_MIRRORED_RUNGS, "lead_interval": "month",
     }
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["year", "", "6Month", "MONTH", "6months", "annual", 6, 0, None, True, ["6month"],
+     {"interval": "6month"}],
+)
+def test_an_unknown_lead_interval_reads_ABSENT_and_drops_nothing_else(value) -> None:
+    """Refuse, never throw: a lead period outside `BillingInterval` is None, and the ladder beside
+    it — the free rung the meter enforces — still mirrors whole."""
+    assert parse_ladder({**LIVE_BODY, "lead_interval": value}) == {
+        **_MIRRORED_RUNGS, "lead_interval": None,
+    }
+
+
+def _drain_with(db: Database, body: dict) -> None:
+    """One real entitlement-drain pass whose ladder fetch returns `parse_ladder(body)`.
+
+    Hermetic: the DB holds no subscriber, and the three per-subscriber network seams are stubbed
+    anyway, so the only thing this pass can do is the ladder refresh under test.
+    """
+    with patch.object(entitlement_drain, "fetch_ladder", return_value=parse_ladder(body)), \
+         patch.object(entitlement_drain, "validate_api_key", side_effect=AssertionError), \
+         patch.object(entitlement_drain, "read_state", return_value=None), \
+         patch.object(entitlement_drain, "consume", return_value=None):
+        counts = entitlement_drain.drain_entitlement_debits(db.path)
+    assert counts["ladder_fetched"] == 1
+
+
+def _mirrored_lead(db: Database) -> object:
+    row = db.get_free_tier_ladder()
+    assert row is not None
+    return row["lead_interval"]
+
+
+@pytest.mark.parametrize(
+    ("body", "column", "resolved"),
+    [
+        (LIVE_BODY, "6month", "6month"),
+        ({**LIVE_BODY, "lead_interval": "month"}, "month", "month"),
+        (PRE_LEAD_BODY, None, LEAD_INTERVAL),
+        ({**LIVE_BODY, "lead_interval": "year"}, None, LEAD_INTERVAL),
+    ],
+    ids=["new-body-6month", "mirrored-month", "old-body", "unknown-value"],
+)
+def test_the_drain_mirrors_the_lead_and_resolve_ladder_serves_it(
+    tmp_db: Database, body: dict, column: object, resolved: str
+) -> None:
+    """AC 1.1 end to end: parse → the drain's upsert → `free_tier_ladder.lead_interval` →
+    `resolve_ladder`. A mirrored `month` resolves to `month`; NULL resolves to the pin."""
+    _drain_with(tmp_db, body)
+    assert _mirrored_lead(tmp_db) == column
+    ladder = resolve_ladder(tmp_db)
+    assert ladder.source == "mirror"
+    assert ladder.lead_interval == resolved
+    # The rest of the ladder mirrored alongside, whatever the lead period did.
+    assert ladder.free_monthly == 100 and ladder.pro_price_usd_6month == 129.0
+
+
+def test_a_mirrored_month_survives_a_later_body_without_the_key_only_as_NULL(
+    tmp_db: Database,
+) -> None:
+    """A rolled-back server stops publishing the key: the next drain overwrites the mirror with
+    NULL, and the picker goes back to the pin. A stale `month` must not outlive its source."""
+    _drain_with(tmp_db, {**LIVE_BODY, "lead_interval": "month"})
+    assert resolve_ladder(tmp_db).lead_interval == "month"
+    _drain_with(tmp_db, PRE_LEAD_BODY)
+    assert _mirrored_lead(tmp_db) is None
+    assert resolve_ladder(tmp_db).lead_interval == LEAD_INTERVAL
+
+
+@pytest.mark.parametrize("stored", ["year", "6MONTH", "", "monthly"])
+def test_an_unknown_value_IN_THE_COLUMN_resolves_to_the_pin(tmp_db: Database, stored: str) -> None:
+    """The column is unconstrained, so the reader is the last line: a value no parser of ours would
+    write (a future term, a hand edit) refuses to the pin and never throws."""
+    _drain_with(tmp_db, LIVE_BODY)
+    with tmp_db._cursor() as cur:
+        cur.execute("UPDATE free_tier_ladder SET lead_interval = ? WHERE id = 1", (stored,))
+    ladder = resolve_ladder(tmp_db)
+    assert ladder.lead_interval == LEAD_INTERVAL
+    assert ladder.source == "mirror", "one unreadable field must not drop the whole mirror"
+
+
+def test_the_fallback_ladder_leads_with_the_pin() -> None:
+    assert LEAD_INTERVAL == "6month"
+    assert _fallback_ladder().lead_interval == LEAD_INTERVAL
 
 
 # ── GROWTH-TG-FREE-ALLOWANCE-W1 R2.1 — the bot reads its OWN allowance ──────────────────────────
@@ -255,7 +390,7 @@ def test_the_pinned_fallbacks_equal_the_captured_live_ladder() -> None:
     """🛑 CH2b's acceptance criterion, in the deterministic form.
 
     A fallback that has drifted from the thing it stands in for is the same defect as a hand-typed
-    constant. This asserts against LIVE_BODY, captured verbatim from production on 2026-08-27 —
+    constant. This asserts against LIVE_BODY, captured verbatim from production on 2026-12-14 —
     hermetic, so it cannot flake on a network blip. The NON-hermetic half (does LIVE_BODY still
     match production?) is `test_live_endpoint_still_matches_the_pinned_fallbacks` below, which is
     opt-in precisely because a suite that needs the internet is a suite that fails on a train.
@@ -274,6 +409,9 @@ def test_the_pinned_fallbacks_equal_the_captured_live_ladder() -> None:
     assert out["pro_monthly_calls"] == PRO_MONTHLY_CALLS
     assert out["pro_daily_calls"] == PRO_DAILY_CALLS
     assert out["pro_price_usd_6month"] == PRO_PRICE_6MONTH_USD
+    # PRICING-PREPAID-FIRST-BOT-W1 — the pinned lead period inherits it too: a drifted pin would
+    # lead the picker with a period AlgoVault's own pages no longer lead with.
+    assert out["lead_interval"] == LEAD_INTERVAL
 
 
 @pytest.mark.skipif(
@@ -305,3 +443,4 @@ def test_live_endpoint_still_matches_the_pinned_fallbacks() -> None:
     assert out["pro_monthly_calls"] == PRO_MONTHLY_CALLS
     assert out["pro_daily_calls"] == PRO_DAILY_CALLS
     assert out["pro_price_usd_6month"] == PRO_PRICE_6MONTH_USD
+    assert out["lead_interval"] == LEAD_INTERVAL

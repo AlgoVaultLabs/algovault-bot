@@ -14,8 +14,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 from algovault_bot import keyboards, quota
-from algovault_bot.messages import signup_url
+from algovault_bot.messages import plan_signup_url, signup_url
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "algovault_bot"
 
@@ -82,15 +84,25 @@ def test_untagged_url_is_byte_identical_to_pre_wave():
     `deriveChannel` keys the channel slug off `utm_source=tg_bot`. Re-slugging any of that would
     orphan every one of them. The emitted BUTTON url is byte-identical before and after this
     wave — measured — because the keyboard used to prepend the very scheme the base now carries.
+
+    🛑 RE-PINNED BY PRICING-PREPAID-FIRST-BOT-W1, BY EXACTLY `&interval=month` (AC 1.2). Every bot
+    paid link now names its period, month included, right after `plan=`. Nothing the historical
+    rows were keyed on moved: `utm_source=tg_bot`, the campaign and their order are byte-equal,
+    and R0 measured that every signal-MCP consumer reads this URL by PARAMETER, none by bytes.
     """
     assert (
         signup_url("quota_100")
-        == "https://api.algovault.com/signup?plan=starter&utm_source=tg_bot&utm_campaign=quota_100"
+        == "https://api.algovault.com/signup?plan=starter&interval=month"
+        "&utm_source=tg_bot&utm_campaign=quota_100"
     )
     # The half that is genuinely historical, pinned on its own so a future scheme change cannot
     # take the query string with it.
     assert signup_url("quota_100").endswith(
-        "/signup?plan=starter&utm_source=tg_bot&utm_campaign=quota_100"
+        "/signup?plan=starter&interval=month&utm_source=tg_bot&utm_campaign=quota_100"
+    )
+    # The move is EXACTLY the period and nothing else: strip it and the pre-wave bytes return.
+    assert signup_url("quota_100").replace("&interval=month", "", 1) == (
+        "https://api.algovault.com/signup?plan=starter&utm_source=tg_bot&utm_campaign=quota_100"
     )
     # absence is absence: no empty parameter, no utm_medium=none
     for falsy in (None, ""):
@@ -114,6 +126,21 @@ def test_source_rides_utm_medium_which_was_verified_free():
     """utm_medium is NULL on all 396 live signup_attribution rows and is already
     read by signal-MCP — so this needs ZERO change in that repo."""
     assert signup_url("quota_100", "devto").endswith("&utm_medium=devto")
+
+
+# ── PRICING-PREPAID-FIRST-BOT-W1 AC 1.2 — every paid link names its period ─
+
+
+@pytest.mark.parametrize("plan", ["starter", "pro"])
+@pytest.mark.parametrize("interval", ["month", "6month"])
+@pytest.mark.parametrize("source", [None, "geo"])
+def test_every_paid_link_names_its_period_right_after_the_plan(plan, interval, source):
+    """The whole shape, for every plan × period × source: `interval` follows `plan=` for BOTH
+    periods, and every utm byte after it is what the composer emitted before the wave."""
+    tail = "&utm_source=tg_bot&utm_campaign=help_message" + (f"&utm_medium={source}" if source else "")
+    assert plan_signup_url(plan, interval, "help_message", source) == (
+        f"https://api.algovault.com/signup?plan={plan}&interval={interval}{tail}"
+    )
 
 
 # ── AC 2.3 — every declared tag still emits its existing value ────────────

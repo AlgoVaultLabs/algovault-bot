@@ -26,7 +26,8 @@ GROWTH-TG-QUOTA-PARITY-W1; it survives only as the fallback for a server that pr
 `telegram` block, which is what keeps the deploy ORDER of the two repos free.
 
 🛑 TOLERANT PARSE, BY CONTRACT. `parse_ladder` reads `free.telegram`, `free.monthly_calls`,
-`free.daily_calls` and the starter/pro rungs, and IGNORES every other key — `_algovault` included
+`free.daily_calls`, the starter/pro rungs and the top-level `lead_interval`
+(PRICING-PREPAID-FIRST-BOT-W1), and IGNORES every other key — `_algovault` included
 (CH1 §2, ratified Q3=b).
 A strict parser here would turn any future ADDITIVE change to a public endpoint into a bot
 outage: signal-MCP ships a new field, the bot rejects the whole response, and every free
@@ -41,6 +42,9 @@ import os
 from typing import Any
 
 import httpx
+
+# `plan_ladder` is a LEAF that imports nothing from the package, so this cannot cycle.
+from .plan_ladder import billing_interval
 
 log = logging.getLogger(__name__)
 
@@ -156,6 +160,12 @@ def parse_ladder(payload: Any) -> dict[str, Any] | None:
         "pro_monthly_calls": p_calls,
         "pro_daily_calls": p_daily,
         "pro_price_usd_6month": p_six,
+        # PRICING-PREPAID-FIRST-BOT-W1 — the paid period the plan picker leads with. Optional like
+        # the prepay totals above: absent (an older server), a future term, a wrong case or a
+        # non-string is None, the drain writes NULL and the picker serves the pinned
+        # `LEAD_INTERVAL` — so the deploy order of the two repos stays free, and a lead period we
+        # cannot read never costs the free rung beside it.
+        "lead_interval": billing_interval(payload.get("lead_interval")),
     }
 
 

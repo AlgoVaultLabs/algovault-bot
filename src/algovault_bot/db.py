@@ -487,6 +487,18 @@ FREE_ALLOWANCE_WINDOW_MIGRATIONS = (
     "ALTER TABLE subscribers ADD COLUMN alerts_window_cap INTEGER",
 )
 
+# PRICING-PREPAID-FIRST-BOT-W1 — the mirror carries the published `lead_interval`: the paid period
+# signal-MCP's own pages offer first ('6month' or 'month'), which the plan picker follows.
+#
+# NULLABLE and unconstrained on purpose, the same terms as PLAN_PICKER_MIGRATIONS: NULL means "the
+# server did not say" (an older server, or a value the parser refused), and `quota.resolve_ladder`
+# serves the pinned `LEAD_INTERVAL` for NULL or for any value outside `BillingInterval`. No CHECK:
+# a constraint violation would raise inside the drain's ladder upsert, and a lead period we cannot
+# read must never cost the free rung beside it. Old code never names the column, so it ignores it.
+LEAD_INTERVAL_MIGRATIONS = (
+    "ALTER TABLE free_tier_ladder ADD COLUMN lead_interval TEXT",
+)
+
 class LadderWindowStamp(NamedTuple):
     """What `upsert_free_tier_ladder` stamped before it moved the mirror (GROWTH-TG-FREE-ALLOWANCE-W1).
 
@@ -979,8 +991,11 @@ class Database:
                 # row per tick — the record the dispatch-timing guard judges.
                 *DISPATCH_LEDGER_MIGRATIONS,
                 # GROWTH-TG-FREE-ALLOWANCE-W1 (2026-10-09): the allowance each 30-day free
-                # window opened with. Additive, LAST.
+                # window opened with.
                 *FREE_ALLOWANCE_WINDOW_MIGRATIONS,
+                # PRICING-PREPAID-FIRST-BOT-W1 (2026-12-14): the published lead period, mirrored.
+                # Follows QUOTA_PARITY_MIGRATIONS, which creates the table. Additive, LAST.
+                *LEAD_INTERVAL_MIGRATIONS,
             ):
                 try:
                     cur.execute(stmt)
@@ -1990,7 +2005,7 @@ class Database:
                     "SELECT free_monthly, free_daily, starter_price_usd, starter_monthly_calls, "
                     "starter_daily_calls, starter_price_usd_6month, pro_price_usd, "
                     "pro_monthly_calls, pro_daily_calls, pro_price_usd_6month, "
-                    "fetched_at FROM free_tier_ladder WHERE id = 1"
+                    "lead_interval, fetched_at FROM free_tier_ladder WHERE id = 1"
                 )
             except sqlite3.OperationalError:
                 # A DB that predates EITHER migration. Same tolerance as the per-row mirror
@@ -2013,6 +2028,7 @@ class Database:
         pro_monthly_calls: int | None = None,
         pro_daily_calls: int | None = None,
         pro_price_usd_6month: float | None = None,
+        lead_interval: str | None = None,
     ) -> LadderWindowStamp:
         """Replace the single mirror row. `id = 1` is pinned by the table's own CHECK.
 
@@ -2020,6 +2036,7 @@ class Database:
         every pre-existing caller and fixture emits an IDENTICAL row — absence writes NULL, and
         `quota.resolve_ladder` reads NULL as "serve the pinned constant". Keyword-only because a
         ten-argument positional call is where a price and a call count get swapped.
+        PRICING-PREPAID-FIRST-BOT-W1 added `lead_interval` on the same terms: None writes NULL.
 
         GROWTH-TG-FREE-ALLOWANCE-W1 (ruling Q1 = A) — THE MIRROR NEVER MOVES UNDER AN UNSTAMPED
         OPEN WINDOW. In ONE `BEGIN IMMEDIATE` transaction, before the row is replaced, every free
@@ -2050,6 +2067,7 @@ class Database:
                         pro_monthly_calls,
                         pro_daily_calls,
                         pro_price_usd_6month,
+                        lead_interval,
                         fetched_at,
                     ),
                 )
@@ -2100,13 +2118,17 @@ class Database:
 
     @staticmethod
     def _write_free_tier_ladder(cur: sqlite3.Cursor, values: tuple[object, ...]) -> None:
-        """The mirror row's one write statement — unchanged by GROWTH-TG-FREE-ALLOWANCE-W1."""
+        """The mirror row's one write statement — unchanged by GROWTH-TG-FREE-ALLOWANCE-W1.
+
+        PRICING-PREPAID-FIRST-BOT-W1 adds `lead_interval`, written like every other rung: the
+        value the parser passed, NULL when it passed None."""
         cur.execute(
             "INSERT INTO free_tier_ladder "
             "(id, free_monthly, free_daily, starter_price_usd, starter_monthly_calls, "
             " starter_daily_calls, starter_price_usd_6month, pro_price_usd, "
-            " pro_monthly_calls, pro_daily_calls, pro_price_usd_6month, fetched_at) "
-            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            " pro_monthly_calls, pro_daily_calls, pro_price_usd_6month, lead_interval, "
+            " fetched_at) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "  free_monthly = excluded.free_monthly,"
             "  free_daily = excluded.free_daily,"
@@ -2118,6 +2140,7 @@ class Database:
             "  pro_monthly_calls = excluded.pro_monthly_calls,"
             "  pro_daily_calls = excluded.pro_daily_calls,"
             "  pro_price_usd_6month = excluded.pro_price_usd_6month,"
+            "  lead_interval = excluded.lead_interval,"
             "  fetched_at = excluded.fetched_at",
             values,
         )

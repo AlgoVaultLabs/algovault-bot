@@ -56,6 +56,10 @@ FIXTURE = Ladder(
     pro_monthly_calls=40404,
     pro_daily_calls=4040,
     pro_price_usd_6month=444.40,
+    # PRICING-PREPAID-FIRST-BOT-W1 — `month` on purpose: the LATENT lead. Every assertion below on
+    # this fixture pins the month-led 2×2 picker, which a server that publishes `lead_interval:
+    # "month"` must still get. The 6-month-led picker is pinned in `test_plan_picker_lead.py`.
+    lead_interval="month",
     source="mirror",
 )
 
@@ -98,25 +102,27 @@ def test_the_picker_renders_four_skus_with_derived_labels_and_urls() -> None:
         "Pro · $444.40/6mo",
     ]
     assert _urls(kb) == [
-        "https://api.algovault.com/signup?plan=starter"
+        "https://api.algovault.com/signup?plan=starter&interval=month"
         "&utm_source=tg_bot&utm_campaign=upgrade_command&utm_medium=geo",
         "https://api.algovault.com/signup?plan=starter&interval=6month"
         "&utm_source=tg_bot&utm_campaign=upgrade_command&utm_medium=geo",
-        "https://api.algovault.com/signup?plan=pro"
+        "https://api.algovault.com/signup?plan=pro&interval=month"
         "&utm_source=tg_bot&utm_campaign=upgrade_command&utm_medium=geo",
         "https://api.algovault.com/signup?plan=pro&interval=6month"
         "&utm_source=tg_bot&utm_campaign=upgrade_command&utm_medium=geo",
     ]
 
 
-def test_only_the_prepay_buttons_carry_an_interval() -> None:
-    """`interval=month` emits NOTHING — that is what keeps the starter/month URL byte-identical
-    to the ~400 historical `signup_attribution` rows minted before this wave."""
+def test_every_button_names_the_period_its_label_offers() -> None:
+    """PRICING-PREPAID-FIRST-BOT-W1 AC 1.2 — reversed from `test_only_the_prepay_buttons_carry_an_
+    interval`, which pinned the old rule that `interval=month` emitted nothing. Every link now
+    states its period, so a `/mo` label can never ride a URL that leaves the term implicit."""
     kb = keyboards.plan_picker_kb(FIXTURE, "upgrade_command")
     assert kb is not None
     urls = _urls(kb)
-    assert [u for u in urls if "interval=" in u] == [urls[1], urls[3]]
-    assert all("interval=month" not in u for u in urls)
+    assert all("interval=" in u for u in urls)
+    assert [u for u in urls if "&interval=month&" in u] == [urls[0], urls[2]]
+    assert [u for u in urls if "&interval=6month&" in u] == [urls[1], urls[3]]
 
 
 def test_absence_of_a_source_emits_no_utm_medium_at_all() -> None:
@@ -212,6 +218,7 @@ def test_a_mirrored_db_serves_the_MIRRORED_ladder(db: Database) -> None:
         starter_daily_calls=777, starter_price_usd_6month=77.50,
         pro_price_usd=404.0, pro_monthly_calls=40404,
         pro_daily_calls=4040, pro_price_usd_6month=444.40,
+        lead_interval="month",
     )
     lad = resolve_ladder(db)
     assert lad.source == "mirror"
@@ -513,8 +520,11 @@ def test_the_starter_month_url_is_byte_identical_through_both_paths() -> None:
     # Re-pinned to the https form by V2 CH1 R3, alongside the twin pin in
     # `tests/test_signup_url_source.py`. There are TWO because the URL is minted through two
     # paths, and editing one while the other fails is how a scheme change half-ships.
+    # PRICING-PREPAID-FIRST-BOT-W1 moved BOTH pins by exactly `&interval=month` (AC 1.2), in the
+    # same commit, for the reason the line above gives.
     assert messages.signup_url("quota_100") == (
-        "https://api.algovault.com/signup?plan=starter&utm_source=tg_bot&utm_campaign=quota_100"
+        "https://api.algovault.com/signup?plan=starter&interval=month"
+        "&utm_source=tg_bot&utm_campaign=quota_100"
     )
     # And exactly ONE scheme: `keyboards.plan_picker_kb` used to prepend `"https://" +`, so the
     # base and the keyboard had to flip in the same commit or every button url became

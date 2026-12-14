@@ -553,6 +553,9 @@ def drain_entitlement_debits(
                 pro_monthly_calls=ladder.get("pro_monthly_calls"),
                 pro_daily_calls=ladder.get("pro_daily_calls"),
                 pro_price_usd_6month=ladder.get("pro_price_usd_6month"),
+                # PRICING-PREPAID-FIRST-BOT-W1 — the published lead period, on the same terms:
+                # `.get`, so a parse that carried none writes NULL and the picker serves the pin.
+                lead_interval=ladder.get("lead_interval"),
             )
             counts["ladder_fetched"] = 1
 

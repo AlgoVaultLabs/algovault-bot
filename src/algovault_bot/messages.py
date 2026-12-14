@@ -23,7 +23,7 @@ from .batch import DEFAULT_TOP_N, TF_ORDER
 # `plan_ladder` is a pure-data LEAF that imports nothing from the package — see its docstring.
 # `quota` imports THIS module, so the pinned ladder cannot be read from there; a default argument
 # is evaluated at `def` time, which also rules out a deferred import inside the function body.
-from .plan_ladder import STARTER_PRICE_6MONTH_USD
+from .plan_ladder import STARTER_PRICE_6MONTH_USD, BillingInterval
 # `plan_ladder` imports nothing local, so this cannot cycle — same edge `referral.py` uses to
 # reach `lang`.
 # TG-REGIME-15M-W1 (C6): the served regime set. `regime_timeframes` imports only `capabilities` and
@@ -48,9 +48,10 @@ SIGNUP_BASE: Final = "https://api.algovault.com/signup"
 #: The SKUs the bot can send a buyer to. `enterprise` is deliberately absent: it has no self-serve
 #: Stripe Price, so a button for it would 4xx a paying prospect.
 SignupPlan = Literal["starter", "pro"]
-#: The billing terms `src/index.ts` accepts. `month` is the default and emits NO `interval` param,
-#: which is what keeps the starter/month URL byte-identical to every historical row.
-SignupInterval = Literal["month", "6month"]
+#: The billing terms `src/index.ts` accepts — `plan_ladder.BillingInterval`, the ONE definition the
+#: ladder mirror also validates against. Every bot paid link names its term, month included
+#: (PRICING-PREPAID-FIRST-BOT-W1; see `plan_signup_url`).
+SignupInterval = BillingInterval
 
 
 def plan_signup_url(
@@ -63,14 +64,18 @@ def plan_signup_url(
 
     Shape, and the PARAMETER ORDER is part of the contract::
 
-        api.algovault.com/signup?plan=<plan>[&interval=6month]&utm_source=tg_bot
+        api.algovault.com/signup?plan=<plan>&interval=<interval>&utm_source=tg_bot
                                 &utm_campaign=<campaign>[&utm_medium=<source>]
 
-    🛑 `interval=month` EMITS NOTHING. `src/index.ts` reads
-    `req.query.interval === '6month' ? '6month' : 'month'`, so month is the default there — and
-    emitting it here would change the starter/month URL that ~400 historical
-    `signup_attribution` rows were minted with, for no behavioural gain. Absence is absence, the
-    same rule `source` already follows.
+    🛑 EVERY LINK NAMES ITS PERIOD, `month` INCLUDED (PRICING-PREPAID-FIRST-BOT-W1). Until that
+    wave `interval=month` emitted nothing and the month links rode `src/index.ts`'s implicit
+    default (`req.query.interval === '6month' ? '6month' : 'month'`). That default bills the same
+    term, so the explicit form changes no checkout — it makes the link state what its label offers,
+    the rule signal-MCP's own `paid-links.ts` `paidCheckoutHref` already follows. The bytes of the
+    month URLs move by exactly `&interval=month`; R0 measured (grep, signal-MCP origin/main
+    b6ea6a3e) that every consumer reads this URL by PARAMETER — `/signup` reads `req.query.*`,
+    `signup_attribution` stores the utm values by name, `deriveChannel` keys on `utm_source` —
+    and none on its bytes.
 
     Three ORTHOGONAL dimensions ride this URL and must never be collapsed:
 
@@ -82,9 +87,7 @@ def plan_signup_url(
     (src/lib/subscriber-attribution.ts) keys the channel slug off it, so re-slugging would orphan
     every historical row and break REVENUE-TRUTH-W1's join. Add; never re-slug.
     """
-    url = f"{SIGNUP_BASE}?plan={plan}"
-    if interval != "month":
-        url = f"{url}&interval={interval}"
+    url = f"{SIGNUP_BASE}?plan={plan}&interval={interval}"
     url = f"{url}&utm_source=tg_bot&utm_campaign={campaign}"
     if source:
         url = f"{url}&utm_medium={source}"
@@ -96,8 +99,9 @@ def signup_url(campaign: str, source: str | None = None) -> str:
 
     🛑 A PROJECTION, NOT A SECOND COMPOSER. It exists so the ~13 call sites that send a buyer to
     the default SKU in prose keep reading the way they always did, and so `tests/
-    test_signup_url_source.py`'s byte-identity assertion — the one that guards ~400 historical
-    `signup_attribution` rows against a silent re-slug — keeps passing UNEDITED.
+    test_signup_url_source.py`'s byte assertion — the one that guards ~400 historical
+    `signup_attribution` rows against a silent re-slug — pins the one composer's output.
+    PRICING-PREPAID-FIRST-BOT-W1 moved that pin by exactly `&interval=month`, and nothing else.
 
     GROWTH-TG-CHANNEL-ACQUISITION-W1 (CH2): ``source`` is the subscriber's first-touch acquisition
     channel (db.get_acquisition_source), carried as ``utm_medium``. It is already read by

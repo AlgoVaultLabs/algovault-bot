@@ -107,21 +107,26 @@ STARTER_MONTHLY_CALLS: Final = 10_000
 # `/api/plans/public` carried no prepay field. R1 of this wave added `price_usd_6month` to that
 # endpoint, so they are mirrored now and these constants are the fallback, not the source.
 from .plan_ladder import (  # noqa: E402  (re-export beside its siblings, not at the import block)
+    LEAD_INTERVAL,
     PRO_DAILY_CALLS,
     PRO_MONTHLY_CALLS,
     PRO_PRICE_6MONTH_USD,
     PRO_PRICE_USD,
     STARTER_DAILY_CALLS,
     STARTER_PRICE_6MONTH_USD,
+    BillingInterval,
+    billing_interval,
 )
 
 __all__ = [
+    "LEAD_INTERVAL",
     "PRO_DAILY_CALLS",
     "PRO_MONTHLY_CALLS",
     "PRO_PRICE_6MONTH_USD",
     "PRO_PRICE_USD",
     "STARTER_DAILY_CALLS",
     "STARTER_PRICE_6MONTH_USD",
+    "BillingInterval",
 ]
 
 WINDOW_DAYS: Final = 30
@@ -458,6 +463,10 @@ class Ladder(NamedTuple):
     pro_monthly_calls: int
     pro_daily_calls: int
     pro_price_usd_6month: float
+    #: PRICING-PREPAID-FIRST-BOT-W1 — the paid period `keyboards.plan_picker_kb` LEADS with, the
+    #: published `lead_interval`. Always one of `BillingInterval`: `resolve_ladder` serves the
+    #: pinned `LEAD_INTERVAL` for a NULL or unknown mirror value, so a caller never re-validates.
+    lead_interval: BillingInterval
     #: 'mirror' = the live ladder signal-MCP published. 'fallback' = the pinned constants, because
     #: the mirror was absent, stale, or unreadable. Carried so a caller can SAY which it served.
     #:
@@ -485,6 +494,7 @@ def _fallback_ladder() -> Ladder:
         pro_monthly_calls=PRO_MONTHLY_CALLS,
         pro_daily_calls=PRO_DAILY_CALLS,
         pro_price_usd_6month=PRO_PRICE_6MONTH_USD,
+        lead_interval=LEAD_INTERVAL,
         source="fallback",
     )
 
@@ -556,6 +566,10 @@ def resolve_ladder(db: Database, now: datetime | None = None) -> Ladder:
         pro_price_usd_6month=_pos_float(
             _row_get(row, "pro_price_usd_6month"), PRO_PRICE_6MONTH_USD
         ),
+        # PRICING-PREPAID-FIRST-BOT-W1 — per field like the rest. The column is unconstrained (see
+        # `db.LEAD_INTERVAL_MIGRATIONS`), so this read is the last line: NULL, or any value outside
+        # `BillingInterval`, REFUSES to the pin and never throws.
+        lead_interval=billing_interval(_row_get(row, "lead_interval")) or LEAD_INTERVAL,
         source="mirror",
     )
 
