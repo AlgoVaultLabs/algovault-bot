@@ -655,10 +655,10 @@ UNSCANWATCH: Final = Command("unscanwatch", (
 FUNDING: Final = Command("funding", (
     Spec("count", default=FUNDING_DEFAULT_COUNT, limit=FUNDING_MAX_COUNT),
 ))
-#: /unwatch [COIN] [TF] [EXCH]: removal accepts any timeframe that could ever have been added;
-#: with a coin and a timeframe it removes, with less it lists (rule 7).
+#: /unwatch [COIN…] [TF] [EXCH]: removal accepts any timeframe that could ever have been added;
+#: with a coin and a timeframe it removes — each named coin's match — with less it lists (rule 7).
 UNWATCH: Final = Command("unwatch", (
-    Spec("coin"),
+    Spec("coin", many=True),
     Spec("timeframe", serves=TIMEFRAMES),
     Spec("exchange"),
 ), all_binds=_ALL_ROW)

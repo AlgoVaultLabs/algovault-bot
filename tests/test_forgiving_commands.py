@@ -50,13 +50,15 @@ def _watch(words: list[str]) -> Any:
 
 
 def _unwatch(words: list[str]) -> Any:
-    removes, only = handlers.read_unwatch(words, COINS)
-    return (removes, only.coin, only.timeframe, only.exchange)
+    """(removes, every named coin, the timeframe, the exchange) — None = any."""
+    removes, coins, only = handlers.read_unwatch(words, COINS)
+    return (removes, " ".join(coins) or None, only.timeframe, only.exchange)
 
 
 def _unscanwatch(words: list[str]) -> Any:
-    key, only = handlers.read_unscanwatch(words)
-    return (*key, bool(only))
+    """(the digest key, removes) — removes: the line named a part and read whole."""
+    removes, key, _ = handlers.read_unscanwatch(words)
+    return (*key, removes)
 
 
 READERS: Final[dict[str, Callable[[list[str]], Any]]] = {
@@ -176,6 +178,11 @@ PARSER_TABLE: Final[dict[str, list[tuple[str, Any]]]] = {
         ("$btc 4 hours KC", (True, "BTC", "4h", "KUCOIN")), ("4h", (False, None, "4h", None)),
         ("eth Hyperliquid", (False, "ETH", None, "HL")), ("btc please", (False, "BTC", None, None)),
         ("Gate.io", (False, None, None, "GATE")),
+        # review 1 R2: a word it cannot read never widens a removal — it lists instead
+        ("BTC all kraken", (False, "BTC", None, None)), ("all all binance.us", (False, None, None, None)),
+        ("BTC all 5h", (False, "BTC", None, None)), ("WIF 4h", (False, "WIF", "4h", None)),
+        # review 1 R4: several coins, each removed
+        ("BTC ETH 4h", (True, "BTC ETH", "4h", None)), ("BTC, ETH 4h", (True, "BTC ETH", "4h", None)),
     ],
     "unscanwatch": [
         ("", (20, "15m", BINANCE, "oi", False)),             # bare: the picker, unchanged
@@ -186,6 +193,7 @@ PARSER_TABLE: Final[dict[str, list[tuple[str, Any]]]] = {
         ("top10 4 hours", (10, "4h", BINANCE, "oi", True)), ("NFR", (20, "15m", BINANCE, "nfr", True)),
         ("top 150 daily", (100, "1d", BINANCE, "oi", True)),
         ("4h every 4h", (20, "4h", BINANCE, "oi", True)),
+        ("20 4h kraken", (20, "4h", BINANCE, "oi", False)),  # review 1 R2: lists, removes nothing
     ],
     "notifications": [
         ("", None),                                           # bare: the usage card, unchanged
@@ -263,6 +271,18 @@ GROUPS: Final[dict[str, tuple[str, ...]]] = {
     "notifications": ("turn", "off"),
 }
 UNKNOWN: Final = ("banana", "please", "🙂", "maybe?", "the", "XYZQ")
+#: Review 1 R2: on a removal an unknown word withholds the delete (the line lists instead), so the
+#: unknown-word property compares what the line names; where each reading keeps `removes`.
+REMOVALS: Final[dict[str, int]] = {"unwatch": 0, "unscanwatch": -1}
+
+
+def _named(command: str, got: Any) -> Any:
+    """A reading without its `removes` part (removal commands only)."""
+    if command not in REMOVALS:
+        return got
+    parts = list(got)
+    del parts[REMOVALS[command]]
+    return tuple(parts)
 
 
 def _order_failures() -> list[tuple[str, str]]:
@@ -293,11 +313,11 @@ def _unknown_failures() -> list[tuple[str, str]]:
     out = []
     with coin_list():
         for command, groups in GROUPS.items():
-            want = reading(command, " ".join(groups))
+            want = _named(command, reading(command, " ".join(groups)))
             for word in UNKNOWN:
                 for at in range(len(groups) + 1):
                     line = " ".join((*groups[:at], word, *groups[at:]))
-                    if reading(command, line) != want:
+                    if _named(command, reading(command, line)) != want:
                         out.append((command, line))
     return out
 
@@ -312,6 +332,17 @@ def test_property_any_case_reads_the_same_for_every_command() -> None:
 
 def test_property_an_unknown_word_changes_nothing_for_every_command() -> None:
     assert _unknown_failures() == []
+
+
+def test_property_on_a_removal_an_unknown_word_withholds_the_delete() -> None:
+    with coin_list():
+        for command, at in REMOVALS.items():
+            groups = GROUPS[command]
+            assert reading(command, " ".join(groups))[at] is True, command
+            for word in ("banana", "maybe?", "XYZQ"):
+                for pos in range(len(groups) + 1):
+                    line = " ".join((*groups[:pos], word, *groups[pos:]))
+                    assert reading(command, line)[at] is False, (command, line)
 
 
 def test_mutation_proof_an_order_dependent_tokenizer_fails_the_order_property(
@@ -671,6 +702,76 @@ def test_unscanwatch_nothing_readable_opens_the_bare_picker(tmp_db: Database) ->
     p = handlers.handle_unscanwatch(tmp_db, 42, "u", "en", ["banana"])
     assert p == remove_picker.scan_picker(tmp_db, 42)
     assert tmp_db.count_scan_watches(42) == 1  # never the all-defaults key
+
+
+# ── review 1 R2: rule 3 never widens a removal; R4: /unwatch removes each named coin ──────────
+
+_BTC_ROWS: Final = ["🗑 BTC · 4h · BINANCE", "🗑 BTC · 1h · BYBIT"]
+#: The review's lines (and an unserved timeframe): each deletes nothing and lists what it read.
+UNREAD_REMOVALS: Final = [
+    ("BTC all kraken", _BTC_ROWS),
+    ("all all binance.us", [*_BTC_ROWS, "🗑 ETH · 4h · BINANCE", "🗑 SOL · 1d · HL"]),
+    ("BTC all 5h", _BTC_ROWS),
+]
+
+
+def test_an_unwatch_line_with_a_word_it_cannot_read_deletes_nothing_and_lists_what_it_read(
+    tmp_db: Database
+) -> None:
+    _watch_rows(tmp_db)
+    for line, listed in UNREAD_REMOVALS:
+        p = handlers.handle_unwatch(tmp_db, 42, "u", "en", line.split())
+        assert isinstance(p, remove_picker.Picker), line
+        assert tmp_db.count_watches(42) == 4, line
+        assert _labels(p.markup) == listed, line
+
+
+def test_an_unwatch_line_with_an_untracked_coin_deletes_nothing(tmp_db: Database) -> None:
+    _watch_rows(tmp_db)
+    p = handlers.handle_unwatch(tmp_db, 42, "u", "en", ["DOGE", "all"])
+    assert isinstance(p, remove_picker.Picker)
+    assert p.text.startswith(messages.batch_unwatch_message(0) + "\n\n")
+    assert tmp_db.count_watches(42) == 4
+
+
+def test_an_unscanwatch_line_with_a_word_it_cannot_read_deletes_nothing_and_lists_what_it_read(
+    tmp_db: Database
+) -> None:
+    tmp_db.upsert_subscriber(42, "u", "en")
+    tmp_db.add_scan_watch(42, 20, "4h", "BINANCE", "4h", "oi")
+    tmp_db.add_scan_watch(42, 10, "1h", "BYBIT", "1h", "oi")
+    p = handlers.handle_unscanwatch(tmp_db, 42, "u", "en", ["20", "4h", "kraken"])
+    assert isinstance(p, remove_picker.Picker)
+    assert _labels(p.markup) == ["🗑 top 20 · BINANCE · 4h · OI"]
+    assert tmp_db.count_scan_watches(42) == 2
+
+
+def test_unwatch_a_line_read_whole_still_removes_as_typed(tmp_db: Database) -> None:
+    _watch_rows(tmp_db)
+    reply = handlers.handle_unwatch(tmp_db, 42, "u", "en", ["BTC", "all"])
+    assert reply == messages.batch_unwatch_message(2) and tmp_db.count_watches(42) == 2
+
+
+def test_mutation_proof_a_removal_that_skips_unknown_words_deletes_wider(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = grammar.read
+    monkeypatch.setattr(grammar, "read", lambda *a, **k: replace(real(*a, **k), unknown=()))
+    _watch_rows(tmp_db)
+    handlers.handle_unwatch(tmp_db, 42, "u", "en", ["BTC", "all", "kraken"])
+    assert tmp_db.count_watches(42) == 2  # both BTC rows gone: the widening R2 forbids
+
+
+def test_unwatch_removes_each_named_coin(tmp_db: Database) -> None:
+    for chat_id, line in ((42, "BTC ETH 4h"), (43, "BTC, ETH 4h")):
+        tmp_db.upsert_subscriber(chat_id, "u", "en")
+        for coin, tf, exch in (("BTC", "4h", "BINANCE"), ("BTC", "1h", "BYBIT"),
+                               ("ETH", "4h", "BINANCE"), ("SOL", "1d", "HL")):
+            tmp_db.add_watch(chat_id, coin, tf, exch, "calls")
+        reply = handlers.handle_unwatch(tmp_db, chat_id, "u", "en", line.split())
+        assert reply == messages.batch_unwatch_message(2), line
+        assert sorted((r["coin"], r["timeframe"]) for r in tmp_db.list_watches(chat_id)) == [
+            ("BTC", "1h"), ("SOL", "1d")], line
 
 
 # ── the host replay (CH4): no pytest needed ─────────────────────────────────────────────────────

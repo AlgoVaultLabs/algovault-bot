@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from algovault_bot import messages, remove_picker
 from algovault_bot.db import Database
 from algovault_bot.handlers import (
     handle_help,
@@ -113,8 +114,16 @@ def test_unwatch_existing(tmp_db: Database) -> None:
 
 
 def test_unwatch_missing(tmp_db: Database) -> None:
+    # TG-FORGIVING-W1 review 1 R2: a coin the chat does not watch deletes nothing and opens the
+    # remove picker — its empty line on an empty watchlist; with watches, the miss notice heads it.
     reply = handle_unwatch(tmp_db, 1, "u", "en", ["BTC", "4h"])
-    assert "isn't on your watchlist" in reply
+    assert isinstance(reply, remove_picker.Picker)
+    assert reply.text == messages.unwatch_picker_empty_message()
+    handle_watch(tmp_db, 1, "u", "en", ["ETH", "4h"])
+    reply = handle_unwatch(tmp_db, 1, "u", "en", ["BTC", "4h"])
+    assert isinstance(reply, remove_picker.Picker)
+    assert reply.text.startswith("Nothing matched — that isn't on your watchlist.")
+    assert tmp_db.count_watches(1) == 1
 
 
 def test_list_empty(tmp_db: Database) -> None:

@@ -921,9 +921,10 @@ def handle_scanwatch(
 
 def read_unscanwatch(
     args: Sequence[str],
-) -> tuple[tuple[int, str, str, str], remove_picker.ScanFilter]:
-    """One /unscanwatch line (`grammar.UNSCANWATCH`): the digest key it names, each part typed
-    or its default, and the filter of only the typed parts (empty = it named nothing)."""
+) -> tuple[bool, tuple[int, str, str, str], remove_picker.ScanFilter]:
+    """One /unscanwatch line (`grammar.UNSCANWATCH`): (removes, the digest key it names — each
+    part typed or its default — and the filter of only the typed parts; empty = it named
+    nothing). It removes when it names a part and is read whole (review 1 R2)."""
     got = grammar.read(grammar.UNSCANWATCH, list(args))
     top_n, timeframe = int(got.value("count")), str(got.value("timeframe"))
     exchange, rank_by = str(got.value("exchange")), str(got.value("lens") or "oi")
@@ -933,7 +934,7 @@ def read_unscanwatch(
         exchange=exchange if "exchange" in got.typed else None,
         rank_by=rank_by if "lens" in got.typed else None,
     )
-    return (top_n, timeframe, exchange, rank_by), only
+    return bool(only) and _reads_whole(got), (top_n, timeframe, exchange, rank_by), only
 
 
 def handle_unscanwatch(
@@ -943,13 +944,14 @@ def handle_unscanwatch(
     path. TG-UNWATCH-BUTTONS-W1: a bare /unscanwatch never reaches here; the adapter opens the
     tap-to-remove picker instead, because the all-defaults key silently missed every other row.
     TG-FORGIVING-W1: the words read through the grammar (`grammar.UNSCANWATCH`), and a miss opens
-    the same picker, showing only the digests that match what was typed."""
+    the same picker, showing only the digests that match what was typed. A line with a word it
+    cannot read removes nothing (review 1 R2): it opens that picker, filtered by what it read."""
     db.upsert_subscriber(chat_id, username, lang_code)
-    (top_n, timeframe, exchange, rank_by), only = read_unscanwatch(args)
+    removes, (top_n, timeframe, exchange, rank_by), only = read_unscanwatch(args)
     if not only:  # nothing readable: the same picker a bare /unscanwatch opens
         return remove_picker.scan_picker(db, chat_id)
     lens = "" if rank_by == "oi" else f" [{rank_label(rank_by)}]"
-    if db.remove_scan_watch(chat_id, top_n, timeframe, exchange, rank_by):
+    if removes and db.remove_scan_watch(chat_id, top_n, timeframe, exchange, rank_by):
         return f"Removed scan digest — top {top_n} on {exchange} @ {timeframe}{lens}."
     return remove_picker.scan_picker(
         db, chat_id, only=only,
@@ -1153,15 +1155,19 @@ def handle_unwatch(
     every 1m row; ``/unwatch BTC 4h`` removes BTC 4h on any exchange.
 
     TG-FORGIVING-W1 (rule 7): the words read through the grammar (`grammar.UNWATCH`), against
-    the coins this chat watches. A coin AND a timeframe (each typed or ``all``) remove; less —
-    ``/unwatch BTC`` — opens the tap-to-remove picker showing only the watches that match, and a
-    filter matching none opens the whole picker under "Nothing matched"."""
+    the coins this chat watches. A coin AND a timeframe (each typed or ``all``) remove — each
+    named coin's match (``/unwatch BTC ETH 4h``); less — ``/unwatch BTC`` — opens the
+    tap-to-remove picker showing only the watches that match, and a filter matching none opens
+    the whole picker under "Nothing matched". A line with a word it cannot read removes nothing
+    (review 1 R2): it opens the picker, filtered by what it did read."""
     db.upsert_subscriber(chat_id, username, lang_code)
 
-    removes, only = read_unwatch(args, watched_coins(db, chat_id))
+    removes, coins, only = read_unwatch(args, watched_coins(db, chat_id))
     if removes:
-        removed = db.remove_watch_batch(
-            chat_id, coin=only.coin, timeframe=only.timeframe, exchange=only.exchange
+        removed = sum(
+            db.remove_watch_batch(chat_id, coin=coin, timeframe=only.timeframe,
+                                  exchange=only.exchange)
+            for coin in (coins or (None,))
         )
         return BatchReply(messages.batch_unwatch_message(removed))
     return remove_picker.watch_picker(
@@ -1169,21 +1175,32 @@ def handle_unwatch(
     )
 
 
+def _reads_whole(got: grammar.Reading) -> bool:
+    """Review 1 R2 — rule 3 never widens a removal: the line has no word the command skipped (an
+    unknown word, a coin the chat does not watch, a value it cannot serve)."""
+    return not got.unknown and got.untracked is None and not got.unserved
+
+
 def read_unwatch(
     args: Sequence[str], watched: Collection[str]
-) -> tuple[bool, remove_picker.WatchFilter]:
+) -> tuple[bool, tuple[str, ...], remove_picker.WatchFilter]:
     """One /unwatch line, read against the coins the chat watches (`grammar.UNWATCH`): (removes,
-    the watches it names — None = any). It removes when it names a coin AND a timeframe, each
-    typed or ``all``; otherwise the filter picks what the picker lists (rule 7)."""
+    every coin it names, the watches it names — None = any). It removes when it is read whole
+    and names a coin AND a timeframe, each typed or ``all``; otherwise the filter picks what the
+    picker lists (rule 7) — its coin only when the line named one."""
     got = grammar.read(grammar.UNWATCH, list(args), coins=watched)
-    coin = got.value("coin") if "coin" in got.typed else None
+    coins = tuple(got.value("coin")) if "coin" in got.typed else ()
     # TIMEFRAMES (the full on-demand set), NOT the push set: REMOVAL must accept any timeframe
     # that could ever have been added, or a retired push timeframe would strand its rows.
     timeframe = got.value("timeframe") if "timeframe" in got.typed else None
     exchange = got.value("exchange") if "exchange" in got.typed else None
-    removes = bool((coin is not None or "coin" in got.all_of)
-                   and (timeframe is not None or "timeframe" in got.all_of))
-    return removes, remove_picker.WatchFilter(coin=coin, timeframe=timeframe, exchange=exchange)
+    removes = _reads_whole(got) and bool(
+        (coins or "coin" in got.all_of) and (timeframe is not None or "timeframe" in got.all_of)
+    )
+    only = remove_picker.WatchFilter(
+        coin=coins[0] if len(coins) == 1 else None, timeframe=timeframe, exchange=exchange
+    )
+    return removes, coins, only
 
 
 # ── TG-FORGIVING-W1 CH3 — slashless commands (rule 8) and the hint line (rule 9) ──────────────
@@ -1199,29 +1216,11 @@ SLASHLESS_COMMANDS: Final = frozenset({
     "watch", "scan", "scanwatch", "regime", "call", "check", "funding", "unwatch", "unscanwatch",
 })
 _SATISFIES: Final[frozenset[grammar.Kind]] = frozenset({"coin", "timeframe", "count"})
-_CHECK_TIMEFRAME: Final = re.compile(r"^\d+[mhdw]$")
 HINT_INTERVAL_S: Final = 600.0
 #: Test seam: the clock the hint's 10-minute limit reads.
 _hint_clock: Callable[[], float] = time.monotonic
 #: chat → when it was last sent the hint line.
 _HINT_SENT: dict[int, float] = {}
-
-
-def _check_line_ok(words: Sequence[str], tracked: Collection[str]) -> bool:
-    """A slashless `check …` line: a tracked coin, and every other word one /check reads — a side,
-    a value or its marker, a timeframe, a filler word — so no word is unknown."""
-    has_coin = False
-    for token in grammar.tokens(list(words)):
-        low = token.lower()
-        if (low in grammar.FILLER or low in grammar.SIDE_WORDS or check._side_of(token, typos=True)
-                or grammar.VALUE_SHAPED.fullmatch(low) or grammar.MARKER_TOKEN.fullmatch(low)
-                or grammar.SEP_LED.fullmatch(low) or _CHECK_TIMEFRAME.fullmatch(low)):
-            continue
-        if grammar.coin_of(token) in tracked:
-            has_coin = True
-            continue
-        return False
-    return has_coin
 
 
 def read_slashless(
@@ -1244,7 +1243,7 @@ def read_slashless(
         c.upper() for c in (coins if coins is not None else (*grammar.QUICK_COINS, *known))
     )
     if head == "check":
-        ok = _check_line_ok(rest, tracked)
+        ok = check.reads_whole_line(rest, tracked)
     else:
         got = grammar.read(grammar.COMMANDS[head], rest, coins=tracked, known=known)
         ok = got.untracked is None and not got.unknown and bool(got.typed & _SATISFIES)
@@ -1272,14 +1271,14 @@ def _utf16(text: str) -> int:
 
 
 def hint_entities() -> list[MessageEntity]:
-    """The hint line's entities: its three examples as code, /help as a command (UTF-16 offsets,
-    as Telegram counts them)."""
+    """The hint line's entities: its three examples as code, and nothing else (UTF-16 offsets, as
+    Telegram counts them). A sender sets only formatting entities; Telegram detects `/help` as a
+    command itself (review 1 R6)."""
     text = messages.FREE_TEXT_HINT
-    spans = [(MessageEntity.CODE, part) for part in messages.FREE_TEXT_HINT_CODE]
-    spans.append((MessageEntity.BOT_COMMAND, messages.FREE_TEXT_HINT_COMMAND))
     return [
-        MessageEntity(type=kind, offset=_utf16(text[:text.index(part)]), length=_utf16(part))
-        for kind, part in spans
+        MessageEntity(type=MessageEntity.CODE, offset=_utf16(text[:text.index(part)]),
+                      length=_utf16(part))
+        for part in messages.FREE_TEXT_HINT_CODE
     ]
 
 
@@ -2341,7 +2340,10 @@ def register_handlers(app: Application, db: Database) -> None:
             spec = replace(spec, coins=[coin], coins_is_all=False)
         if timeframe is not None:
             spec = replace(spec, tfs=[timeframe], tfs_is_all=False)
-        chat_id = update.effective_user.id if update.effective_user else 0
+        # Review 1 R1: the chat the /watch was typed in — as its typed half read it — never the
+        # tapper's own id (a group's tap would land in the tapper's DM, or fail its FK).
+        chat_id, username, lang = _user_meta(update)
+        db.upsert_subscriber(chat_id, username, lang)
         reply = watch_spec(db, chat_id, spec)
         markup = (
             _batch_confirm_kb(reply, ctx) if reply.confirm and reply.pending is not None

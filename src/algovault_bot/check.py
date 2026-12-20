@@ -311,6 +311,29 @@ def parse_line(
     ignored too, so the default stands — the answer's first line shows what was checked. It never
     fetches.
     """
+    got = _read_words(words)
+    coins = _warm_universe() if universe is None else frozenset(c.upper() for c in universe)
+    return Draft(
+        pick_coin(list(got.candidates), known, coins), got.side,
+        DEFAULT_SIZE_USD if got.size is None else got.size, got.leverage, got.stop,
+    )
+
+
+@dataclass(frozen=True)
+class _Words:
+    """What `/check` reads from one line before it picks the coin (G1–G5): the side, the values,
+    the coin-shaped words in line order, and the words it reads as nothing at all."""
+
+    side: Side | None
+    size: float | None
+    leverage: float | None
+    stop: float | None
+    candidates: tuple[str, ...]
+    unread: tuple[str, ...]
+
+
+def _read_words(words: list[str]) -> _Words:
+    """THE reading of a /check line: `parse_line` and `reads_whole_line` both project from it."""
     tokens = _tokens(words)
     lows = [t.lower() for t in tokens]
     exact_side = next((s for t in tokens if (s := _side_of(t, typos=False))), None)
@@ -320,6 +343,7 @@ def parse_line(
         if name in _STOP_MARKERS and stop is None:
             stop = parse_value("stop", value)
     candidates: list[str] = []
+    unread: list[str] = []
     side: Side | None = exact_side
     size: float | None = None
     leverage: float | None = None
@@ -343,13 +367,20 @@ def parse_line(
             continue
         if _TIMEFRAME_TOKEN.fullmatch(low) or low in _FILLER:
             continue
-        if (coin := _coin_of(token)) is not None and coin not in candidates:
+        if (coin := _coin_of(token)) is None:
+            unread.append(token)
+        elif coin not in candidates:
             candidates.append(coin)
-    coins = _warm_universe() if universe is None else frozenset(c.upper() for c in universe)
-    return Draft(
-        pick_coin(candidates, known, coins), side, DEFAULT_SIZE_USD if size is None else size,
-        leverage, stop,
-    )
+    return _Words(side, size, leverage, stop, tuple(candidates), tuple(unread))
+
+
+def reads_whole_line(words: list[str], tracked: Collection[str]) -> bool:
+    """TG-FORGIVING-W1 rule 8 for a slashless `check …` line: `/check` reads every word — a side,
+    a value or its marker, a timeframe, a filler word — and each coin-shaped word is one of
+    `tracked`, at least one. The very reading `parse_line` makes (one derivation, review 1 R5)."""
+    got = _read_words(words)
+    listed = {c.upper() for c in tracked}
+    return bool(got.candidates) and not got.unread and set(got.candidates) <= listed
 
 
 _EDGE_PUNCT: Final = "\"'()[]{}!?;:"
@@ -1222,6 +1253,17 @@ class _PromptReplyFilter(filters.MessageFilter):
     def filter(self, message: Message) -> bool:
         return takes_text(message)
 
+
+class _CommandFilter(filters.MessageFilter):
+    """`is_command` as a filter: a `/` command, or a line read as one (rule 8)."""
+
+    def filter(self, message: Message) -> bool:
+        return is_command(message)
+
+
+#: A `/` command or a line read as one (TG-FORGIVING-W1 rule 8, review 1 R3): a text step of a
+#: wizard skips it, so the line runs as its command.
+COMMAND_LIKE: filters.MessageFilter = _CommandFilter()
 
 #: The handler's filter: a private-chat text that answers an `Others` prompt.
 PROMPT_REPLY: Final = (

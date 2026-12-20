@@ -639,13 +639,12 @@ def removal_cancelled_message() -> str:
 
 # TG-FORGIVING-W1 rule 9 — the one line a private text gets when nothing takes it (copy T5,
 # verbatim). Its three examples are sent as code entities (a tap copies, never runs a bare
-# command); /help stays a command.
+# command); /help stays a command — Telegram detects it in the plain text (review 1 R6).
 FREE_TEXT_HINT: Final = (
     "🤔 Not sure what you mean. Try /check BTC long, /call ETH 4h or /watch SOL 1h — "
     "/help lists them all."
 )
 FREE_TEXT_HINT_CODE: Final = ("/check BTC long", "/call ETH 4h", "/watch SOL 1h")
-FREE_TEXT_HINT_COMMAND: Final = "/help"
 
 
 # The watch wizard's two prompts (TG-BUTTON-UX-W1). TG-FORGIVING-W1 (rule 5): a typed /watch

@@ -390,9 +390,9 @@ def _span(text: str, entity: MessageEntity) -> str:
     return raw[entity.offset * 2:(entity.offset + entity.length) * 2].decode("utf-16-le")
 
 
-def test_hello_gets_the_line_with_its_examples_as_code_and_help_as_a_command(
-    tmp_db: Database
-) -> None:
+def test_hello_gets_the_line_with_exactly_its_three_examples_as_code(tmp_db: Database) -> None:
+    """Review 1 R6: a sender sets only formatting entities (TDLib `inputMessageText`); Telegram
+    detects `bot_command` itself, so /help goes as plain text and no BOT_COMMAND is sent."""
     chat = _Chat(tmp_db)
     chat.say("hello")
     (sent,) = chat.sent
@@ -400,7 +400,7 @@ def test_hello_gets_the_line_with_its_examples_as_code_and_help_as_a_command(
     spans = [(e.type, _span(sent["text"], e)) for e in sent["entities"]]
     assert spans == [
         (MessageEntity.CODE, "/check BTC long"), (MessageEntity.CODE, "/call ETH 4h"),
-        (MessageEntity.CODE, "/watch SOL 1h"), (MessageEntity.BOT_COMMAND, "/help"),
+        (MessageEntity.CODE, "/watch SOL 1h"),
     ]
 
 
@@ -444,3 +444,85 @@ def test_help_is_still_a_command(tmp_db: Database) -> None:
     chat = _Chat(tmp_db)
     chat.say("/help")
     assert chat.hints() == 0 and "/watch" in chat.texts()[-1]
+
+
+# ── review 1 R1: the tap that completes a partial /watch commits under the chat ────────────────
+
+@pytest.mark.parametrize("tapper_started", [False, True])
+def test_a_group_watch_completed_by_a_tap_lands_in_the_group(
+    tmp_db: Database, tapper_started: bool
+) -> None:
+    if tapper_started:
+        tmp_db.upsert_subscriber(42, "t", "en")  # the tapper also has a DM with the bot
+    chat = _Chat(tmp_db, chat_id=-100555, chat_type=GROUP)
+    chat.say("/watch btc")
+    assert chat.texts() == ["📈 BTC — pick a timeframe:"]
+    chat.tap(chat.sent[-1]["id"], "4h")
+    (row,) = tmp_db.list_watches(-100555)
+    assert (row["coin"], row["timeframe"], row["exchange"]) == ("BTC", "4h", "BINANCE")
+    assert tmp_db.count_watches(42) == 0  # nothing lands in the tapper's DM
+
+
+# ── review 1 R3: a slashless line is a command to the watch wizard too ─────────────────────────
+
+def test_a_slashless_watch_while_the_wizard_waits_adds_the_watch_and_ends_the_ask(
+    tmp_db: Database
+) -> None:
+    chat = _Chat(tmp_db)
+    chat.say("/watch 4h")  # the wizard now waits for a coin
+    assert chat.texts() == [messages.WATCH_COIN_PROMPT]
+    chat.say("watch eth 4h")
+    assert "ETH · 4h · BINANCE · Trade calls" in chat.texts()[-1]
+    assert [(r["coin"], r["timeframe"]) for r in tmp_db.list_watches(42)] == [("ETH", "4h")]
+    chat.say("hello")
+    assert chat.texts()[-1] == messages.FREE_TEXT_HINT
+
+
+class _NeverACommand(filters.MessageFilter):
+    def filter(self, message: Message) -> bool:
+        return False
+
+
+def test_mutation_proof_a_wizard_text_step_that_sees_only_slashes_swallows_the_line(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(check, "COMMAND_LIKE", _NeverACommand())
+    chat = _Chat(tmp_db)
+    chat.say("/watch 4h")
+    chat.say("watch eth 4h")
+    assert tmp_db.count_watches(42) == 0  # the coin step took the line as a ticker
+
+
+# ── review 1 R5: one derivation of what /check reads ───────────────────────────────────────────
+
+def test_handlers_keeps_no_copy_of_what_check_reads() -> None:
+    import inspect
+
+    assert not hasattr(handlers, "_CHECK_TIMEFRAME") and not hasattr(handlers, "_check_line_ok")
+    assert r"\d+[mhdw]" not in inspect.getsource(handlers)
+
+
+def test_a_slashless_check_line_is_read_by_checks_own_predicate(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[list[str]] = []
+
+    def spy(words: list[str], tracked: Any) -> bool:
+        seen.append(list(words))
+        return True
+
+    monkeypatch.setattr(check, "reads_whole_line", spy)
+    assert handlers.read_slashless("check zzz qqq", COINS) == "/check zzz qqq"
+    assert seen == [["zzz", "qqq"]]
+
+
+@pytest.mark.parametrize("words,whole", [
+    ("btc long", True), ("eth short 2k 3x sl 2%", True), ("btc 4h", True),
+    ("btc lnog", True),          # one slip of `long`: /check reads it as the side
+    ("btc long shrot", False),   # with a side typed, /check reads the slip as a coin it lacks
+    ("later", False), ("", False), ("btc later", False),
+])
+def test_the_check_predicate_is_parse_lines_own_reading(words: str, whole: bool) -> None:
+    assert check.reads_whole_line(words.split(), COINS) is whole
+    if whole:
+        assert check.parse_line(words.split(), universe=COINS).coin in COINS

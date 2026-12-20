@@ -28,7 +28,7 @@ from telegram.ext import (
 )
 from telegram.warnings import PTBUserWarning
 
-from . import keyboards, messages
+from . import check, keyboards, messages
 from .notices import MoneyNotice
 from .reply import send_reply
 from .validators import ValidationError, normalize_coin
@@ -278,7 +278,9 @@ def build_watch_conversation(
         W_COIN: [
             CallbackQueryHandler(_pick_coin, pattern=r"^wz:coin:"),
             CallbackQueryHandler(_type_ticker, pattern=r"^wz:type$"),
-            MessageHandler(filters.TEXT & ~filters.COMMAND, _got_ticker),
+            # Review 1 R3: a line read as a command (rule 8) is a command here too — it runs
+            # as its `/` form, never as a typed ticker.
+            MessageHandler(filters.TEXT & ~filters.COMMAND & ~check.COMMAND_LIKE, _got_ticker),
             _cancel_h,
         ],
         W_TF: [
