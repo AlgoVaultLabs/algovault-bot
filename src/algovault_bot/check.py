@@ -172,8 +172,10 @@ _FILLER: Final = frozenset({
 })
 _NUM: Final = r"\d[\d,]*(?:\.\d+)?"
 # ── THE GRAMMAR (TG-CHECK-W1-R2, CH-G) — closed: every token is exactly one of these ────────────
-# G1 TOKENS: whitespace words; `stop loss` / `take profit` join into one token; a VALUE-SHAPED or
-#    marked token is never split on its comma. A unit typed as its own word joins its number only
+# G1 TOKENS: whitespace words, each stripped first of trailing `, ; . : ! ?` and closing brackets
+#    and of a leading opening bracket (the stripped word is kept: `2,5k,` → `2,5k`, `tp;` → `tp`);
+#    `stop loss` / `take profit` join into one token; a VALUE-SHAPED or marked token is never split
+#    on its comma. A unit typed as its own word joins its number only
 #    when every unit on the joined token belongs to ONE reader (`2500 usd`, `3 x`, `$ 2500`; never
 #    `$1000 x`). A spaced `x` between two numbers joins the one that reads as a valid leverage —
 #    the right one if both do — and the other keeps its own reading (`$1000 x 10` → $1,000, 10x).
@@ -181,11 +183,13 @@ _NUM: Final = r"\d[\d,]*(?:\.\d+)?"
 #    optional `k`, `x`, `%` or usd suffix (`k` may precede the usd suffix), or an `x` prefix.
 #    Tickers (`1INCH`, `1000PEPE`, `SLP`, `XRP`) are not. Shaped counts whether or not a reader
 #    accepts the value.
-# G3 MARKERS: stop — sl, stop, stop loss, stop-loss, stoploss; target — tp, target, take profit,
-#    take-profit. Any case, an optional `:`/`=`. A marker takes, in this order: (1) its attached
-#    value; (2) the first VALUE-SHAPED token after it (a `:`/`=`-led one included), passing over
-#    any other word and stopping at the next marker; (3) when nothing after it, the nearest
-#    VALUE-SHAPED token before it that no other marker took. (Ruling 2026-12-20T18:38.)
+# G3 MARKERS: stop — sl, s/l, stop, stop loss, stop-loss, stop_loss, stoploss; target — tp, t/p,
+#    target, take profit, take-profit, take_profit, takeprofit (never `tgt`: a ticker). Any case,
+#    an optional `:`/`=`. A marker takes, in this order: (1) its attached value; (2) the first
+#    VALUE-SHAPED token after it (a `:`/`=`-led one included), passing over any other word and
+#    stopping at the next marker; (3) when nothing after it, the nearest VALUE-SHAPED token before
+#    it that no other marker took; (4) when still nothing, the nearest such token after it,
+#    crossing other markers. (Rulings 2026-12-20T18:38 and 18:52.)
 # G4 A marker ALWAYS consumes its value: a stop → parse_value("stop", v) (None → no stop); a target
 #    → dropped. A marked value never reaches the size or the leverage.
 # G5 An unmarked VALUE-SHAPED token: an `x` form → parse_value("leverage"); a `%` form → ignored;
@@ -198,8 +202,8 @@ _VALUE_BODY: Final = (
 )
 _VALUE_SHAPED: Final = re.compile(rf"^{_VALUE_BODY}$")
 _LEVERAGE_SHAPED: Final = re.compile(rf"^-?(?:{_CUR_PREFIX}?{_NUM}x|x{_NUM})$")
-_STOP_MARKERS: Final = ("stop-loss", "stoploss", "stop", "sl")
-_TARGET_MARKERS: Final = ("take-profit", "target", "tp")
+_STOP_MARKERS: Final = ("stop-loss", "stop_loss", "stoploss", "stop", "s/l", "sl")
+_TARGET_MARKERS: Final = ("take-profit", "take_profit", "takeprofit", "target", "t/p", "tp")
 #: The two-word markers, joined by `_tokens` into their hyphenated form (`stop loss2` → `stop-loss2`).
 _TWO_WORD_MARKERS: Final[dict[str, str]] = {"stop": "loss", "take": "profit"}
 _SEP: Final = r"[:=]"
@@ -292,18 +296,27 @@ def _coin_of(token: str) -> str | None:
 
 #: A unit typed as its own word, joined onto the number before it (`2500 usd`, `1.5 %`, `3 x`).
 _UNIT_WORDS: Final = frozenset({"usd", "usdt", "usdc", "$", "%", "k", "x"})
-#: A unit typed as its own word BEFORE the number (`x 3`, `$ 2500`).
-_UNIT_PREFIXES: Final = frozenset({"x", "$"})
+#: A unit typed as its own word BEFORE the number (`x 3`, `$ 2500`, `usd 2500`).
+_UNIT_PREFIXES: Final = frozenset({"x", "$", "usd", "usdt", "usdc"})
+#: G1: what a word sheds before it is classified — trailing punctuation and closing brackets, and
+#: a leading opening bracket (`2,5k,` → `2,5k`, `tp...` → `tp`, `(2%)` → `2%`).
+_TRAILING_PUNCT: Final = ",;.:!?)]}"
+_LEADING_PUNCT: Final = "([{"
 
 
 def _tokens(words: list[str]) -> list[str]:
     """G1: whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`).
     A unit typed as its own word joins its number when the result is one reader's (`2500 usd` →
     `2500usd`, `x 3` → `x3`, `sl3 x` → `sl3x`; `$1000 x` stays apart), a spaced `x` between two
-    numbers joins the one that reads as a leverage (`1000 x 10` → `1000`, `x10`), and `stop loss` / `take profit` join into one marker (`stop loss2` →
-    `stop-loss2`) — so the line and `parse_value` always see the same tokens."""
+    numbers joins the one that reads as a leverage (`1000 x 10` → `1000`, `x10`), and
+    `stop loss` / `take profit` join into one marker (`stop loss2` → `stop-loss2`) — so the line
+    and `parse_value` always see the same tokens. Each word first sheds its edge punctuation
+    (`_TRAILING_PUNCT`, `_LEADING_PUNCT`); a word that is only punctuation is dropped."""
     out: list[str] = []
-    for word in " ".join(words).split():
+    for raw in " ".join(words).split():
+        word = raw.lstrip(_LEADING_PUNCT).rstrip(_TRAILING_PUNCT)
+        if not word:
+            continue
         out.extend([word] if _WHOLE_TOKEN.fullmatch(word.lower()) else
                    [p for p in word.split(",") if p])
     merged: list[str] = []
@@ -363,10 +376,11 @@ def _pick_coin(candidates: list[str], known: Collection[str]) -> str | None:
 
 
 def _claim_marked_values(lows: list[str]) -> tuple[set[int], list[tuple[str, str]]]:
-    """G3: each marker's value, in two phases — attached or the first VALUE-SHAPED token after it
+    """G3: each marker's value, in three phases — attached or the first VALUE-SHAPED token after it
     (passing over other words, stopping at the next marker); then, for a marker that found
-    nothing, the nearest unclaimed VALUE-SHAPED token before it. Returns every token index a
-    marker owns (the markers' own included) and, in line order, each (marker, value) pair."""
+    nothing, the nearest unclaimed VALUE-SHAPED token before it; then, for one that still has
+    nothing, the nearest unclaimed one after it, crossing other markers. Returns every token index
+    a marker owns (the markers' own included) and, in line order, each (marker, value) pair."""
     markers = [(i, m) for i, low in enumerate(lows) if (m := _MARKER_TOKEN.fullmatch(low))]
     owned = {i for i, _ in markers}
     values: dict[int, str] = {}
@@ -392,6 +406,13 @@ def _claim_marked_values(lows: list[str]) -> tuple[set[int], list[tuple[str, str
         owned.add(j)
     for i in waiting:
         j = next((j for j in range(i - 1, -1, -1) if j in values and j not in owned), None)
+        if j is not None:
+            found[i] = values[j]
+            owned.add(j)
+    for i in waiting:
+        if i in found:
+            continue
+        j = next((j for j in range(i + 1, len(lows)) if j in values and j not in owned), None)
         if j is not None:
             found[i] = values[j]
             owned.add(j)

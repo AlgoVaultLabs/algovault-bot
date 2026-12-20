@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import random
 import re
 import subprocess
 import time
@@ -899,6 +900,24 @@ PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None,
     ("BTC long sl -2%", ("BTC", "long", 1000, None, 2)),
     ("BTC long -2500", ("BTC", "long", 1000, None, None)),
     ("BTC long usd2500", ("BTC", "long", 2500, None, None)),
+    # R2 review 2: trailing punctuation never splits a marked value; G3 phase 3; new markers
+    ("BTC long sl 2,5k, tp 4", ("BTC", "long", 1000, None, None)),
+    ("BTC long tp 1,5x, sl 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long tp 2,500usd, sl 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long sl $2,5k, tp 3", ("BTC", "long", 1000, None, None)),
+    ("BTC long sl 1,5%, tp 3", ("BTC", "long", 1000, None, 1.5)),
+    ("BTC long 2,5k, 3x", ("BTC", "long", 2500, 3, None)),
+    ("BTC long tp; 95k", ("BTC", "long", 1000, None, None)),
+    ("BTC long tp... 95k", ("BTC", "long", 1000, None, None)),
+    ("BTC long 95k.", ("BTC", "long", 95000, None, None)),
+    ("BTC. long (2%)", ("BTC", "long", 1000, None, None)),
+    ("BTC long sl usd 2", ("BTC", "long", 1000, None, None)),
+    ("BTC long sl tp 95k 105k", ("BTC", "long", 1000, None, None)),
+    ("BTC long stop_loss 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long s/l 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long take_profit 110k", ("BTC", "long", 1000, None, None)),
+    ("BTC long takeprofit 110k", ("BTC", "long", 1000, None, None)),
+    ("BTC long t/p 3x", ("BTC", "long", 1000, None, None)),
 ]
 
 
@@ -910,8 +929,8 @@ def test_the_parser_is_forgiving(line: str, want: tuple) -> None:
 
 #: Copy v3 §7's stop forms, plus `2,5%` (review 2), and every stop marker the ruling names.
 COPY_STOP_FORMS: Final = ("1.5", "1.5%", "1,5", "stop 1.5", "sl 1.5", "2,5%")
-STOP_MARKERS: Final = ("sl", "stop", "stop loss", "stop-loss", "stoploss")
-TARGET_MARKERS: Final = ("tp", "target", "take profit", "take-profit")
+STOP_MARKERS: Final = ("sl", "stop", "stop loss", "stop-loss", "stoploss", "stop_loss", "s/l")
+TARGET_MARKERS: Final = ("tp", "target", "take profit", "take-profit", "take_profit", "takeprofit", "t/p")
 
 
 @pytest.mark.parametrize("marker", STOP_MARKERS)
@@ -1680,14 +1699,17 @@ GRAMMAR_FORMS: Final = tuple(dict.fromkeys(G2_FORMS + COPY_FORMS))
 #: How a form is joined to its marker: attached, spaced, `:` and `=` (each tight and spaced).
 JOINERS: Final = ("", " ", ":", ": ", " : ", " :", "=", "= ", " = ")
 _STOP_WORDS_OF_FORMS: Final = ("stop ", "sl ")
+#: R2 review 2: what a word may end with (`sl 2,5k, tp 4`); "" is the form as written.
+TRAILING: Final = (",", ";", ".", ":", "!", "?", ")")
 
 
 def _marked_lines(marker: str, form: str) -> list[str]:
     joiners = JOINERS if not form.startswith(_STOP_WORDS_OF_FORMS) else (" ", ": ", " : ", "= ", " = ")
     lines = []
     for j in joiners:
-        marked = f"{marker}{j}{form}"
-        lines += [f"{marked} BTC long", f"BTC {marked} long", f"BTC long {marked}"]
+        for end in ("", *TRAILING):
+            marked = f"{marker}{j}{form}{end}"
+            lines += [f"{marked} BTC long", f"BTC {marked} long", f"BTC long {marked}"]
     return lines
 
 
@@ -1731,22 +1753,27 @@ def test_grammar_property_2_covers_every_unmarked_form() -> None:
 def test_grammar_property_2_an_unmarked_value_reads_as_its_reader_reads_it(
     form: str, kind: str
 ) -> None:
-    got = parse_line(f"BTC long {form}".split())
     size = parse_value("size", form) if kind == "size" else None
     leverage = parse_value("leverage", form) if kind == "leverage" else None
-    assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == (
-        "BTC", "long", 1000 if size is None else size, leverage, None,
-    )
+    for end in ("", *TRAILING):
+        got = parse_line(f"BTC long {form}{end}".split())
+        assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == (
+            "BTC", "long", 1000 if size is None else size, leverage, None,
+        ), form + end
 
 
 @pytest.mark.parametrize("token", [*G2_FORMS, "$5x", "2.5kusd", "sl95k", "tp$110k", "stop-loss:2,5%"])
 def test_grammar_value_shaped_and_marked_tokens_are_never_split(token: str) -> None:
     assert check._tokens([token]) == [token]
+    for end in TRAILING:  # R2 review 2: the stripped word is kept whole
+        assert check._tokens([token + end]) == [token], token + end
+    assert check._tokens(["(" + token]) == [token]
 
 
 @pytest.mark.parametrize("line,coin", [
     ("1INCH long", "1INCH"), ("1000PEPE short", "1000PEPE"), ("SLP long", "SLP"), ("XRP long", "XRP"),
     ("long 95k", None), ("long sl 2", None), ("long $5x", None),
+    ("long s/l 2", None), ("long t/p 3x", None), ("long takeprofit 110k", None), ("TGT long", "TGT"),
 ])
 def test_grammar_markers_and_value_shaped_tokens_are_never_coins(line: str, coin: str | None) -> None:
     assert parse_line(line.split()).coin == coin
@@ -1856,6 +1883,8 @@ async def test_the_stop_prompt_asks_again_on_a_price_level(
     (["2500", "usd"], ["2500usd"]), (["3", "x"], ["3x"]), (["1.5", "%"], ["1.5%"]),
     (["$", "2500"], ["$2500"]), (["sl3", "x"], ["sl3x"]), (["x", "3"], ["x3"]),
     (["2.5", "k", "usd"], ["2.5kusd"]),
+    (["usd", "2"], ["usd2"]), (["USDT", "2500"], ["USDT2500"]), (["2,5k,", "tp"], ["2,5k", "tp"]),
+    (["tp;", "95k."], ["tp", "95k"]), (["tp...", "(2%)"], ["tp", "2%"]), (["...", "?", ":"], []),
 ])
 def test_a_unit_word_joins_only_one_readers_number(words: list[str], want: list[str]) -> None:
     assert check._tokens(words) == want
@@ -1876,20 +1905,29 @@ def test_grammar_property_4_a_marker_takes_its_value_across_connectors_and_in_ei
     marker: str, form: str
 ) -> None:
     want = ("BTC", "long", 1000, None, _g4_stop(marker, form))
-    lines = [f"BTC long {marker} {c} {form}" for c in CONNECTORS]
-    lines += [f"{marker} {c} {form} BTC long" for c in CONNECTORS]
-    lines += [f"BTC long {form} {marker}", f"BTC long with a {form} {marker}",
-              f"{form} {marker} BTC long"]
+    lines = []
+    for end in ("", *TRAILING):
+        lines += [f"BTC long {marker} {c} {form}{end}" for c in CONNECTORS]
+        lines += [f"{marker} {c} {form}{end} BTC long" for c in CONNECTORS]
+        lines += [f"BTC long {form}{end} {marker}", f"BTC long with a {form}{end} {marker}",
+                  f"{form}{end} {marker} BTC long"]
     for line in lines:
         got = parse_line(line.split())
         assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == want, line
 
 
-def test_a_marker_never_takes_a_value_past_the_next_marker() -> None:
+def test_g3_never_gives_a_marker_a_value_another_marker_took() -> None:
     got = parse_line("BTC long tp sl 2".split())
-    assert (got.size_usd, got.stop_pct) == (1000, 2)  # tp finds sl first, then looks back: nothing
+    assert (got.size_usd, got.stop_pct) == (1000, 2)  # tp: sl's 2 is taken, nothing before it
     got = parse_line("BTC long sl tp 3".split())
     assert (got.size_usd, got.stop_pct) == (1000, None)
+
+
+def test_g3_phase_3_a_marker_with_nothing_takes_the_nearest_free_value_after_it() -> None:
+    got = parse_line("BTC long sl tp 95k 105k".split())  # tp: 95k; sl: 105k, past tp
+    assert (got.size_usd, got.leverage, got.stop_pct) == (1000, None, None)
+    got = parse_line("BTC long sl tp 3 2%".split())
+    assert (got.size_usd, got.leverage, got.stop_pct) == (1000, None, 2)
 
 
 # ── R2 review 1 — F3: a leading minus; a usd prefix ─────────────────────────────────────────────
@@ -1900,8 +1938,54 @@ def test_a_marker_never_takes_a_value_past_the_next_marker() -> None:
     ("size", "-2500", None), ("leverage", "-3", None), ("leverage", "-3x", None),
     ("size", "usd2500", 2500), ("size", "usdt2500", 2500), ("size", "€2500", None),
     ("stop", "usd2", None), ("leverage", "usd3", None),
+    # R2 review 2: a usd typed as its own word before the number is a prefix too
+    ("stop", "usd 2", None), ("leverage", "usd 3", None), ("size", "usd 2500", 2500),
+    ("stop", "USDT 2", None), ("size", "usdc 2500", 2500), ("stop", "1,5%,", 1.5),
 ])
 def test_a_minus_is_dropped_by_the_stop_reader_only_and_usd_prefixes_a_size(
     field: str, text: str, want: float | None
 ) -> None:
     assert parse_value(field, text) == want  # type: ignore[arg-type]
+
+
+
+# ── R2 review 2 — grammar property 5: the gate for the marked-value class ───────────────────────
+
+FUZZ_SEED: Final = 2026_12_20
+FUZZ_LINES: Final = 10_000
+
+
+def _fuzz_group(rng: random.Random) -> str:
+    marker = rng.choice(STOP_MARKERS + TARGET_MARKERS)
+    form = rng.choice(GRAMMAR_FORMS)
+    joins = ["", " "] if not form.startswith(_STOP_WORDS_OF_FORMS) else [" "]
+    join = rng.choice(joins + [f" {c} " for c in CONNECTORS])
+    return f"{marker}{join}{form}{rng.choice(('', *TRAILING))}"
+
+
+def _fuzz_lines() -> list[tuple[str, str, str]]:
+    rng = random.Random(FUZZ_SEED)
+    out = []
+    for _ in range(FUZZ_LINES):
+        coin, side = rng.choice(("BTC", "ETH", "SOL")), rng.choice(("long", "short"))
+        parts = [coin, side, *(_fuzz_group(rng) for _ in range(rng.randint(1, 3)))]
+        rng.shuffle(parts)
+        out.append((" ".join(parts), coin, side))
+    return out
+
+
+def test_grammar_property_5_a_seeded_fuzz_never_sizes_or_levers_a_marked_value() -> None:
+    """The gate the build law requires after the 5th same-class fix: 10,000 seeded lines of a coin,
+    a side and 1-3 groups (marker, connector, a G2 or copy form, a trailing character) in any
+    order. Every line keeps bar (a): size $1,000 and no leverage."""
+    lines = _fuzz_lines()
+    assert len(set(lines)) > 9_000  # the corpus is built here, so its vacuity guard is too
+    started = time.perf_counter()
+    bad = []
+    for line, coin, side in lines:
+        got = parse_line(line.split())
+        if (got.coin, got.side, got.size_usd, got.leverage) != (coin, side, 1000, None):
+            bad.append((line, got.coin, got.side, got.size_usd, got.leverage))
+    elapsed = time.perf_counter() - started
+    assert not bad, f"{len(bad)} of {FUZZ_LINES} lines: {bad[:10]}"
+    assert elapsed < 10, elapsed
