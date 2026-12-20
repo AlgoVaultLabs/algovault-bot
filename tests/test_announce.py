@@ -63,6 +63,7 @@ COHORT: Final[dict[int, str]] = {
     11: "send",       # private, 8 days old
     12: "send",       # private, 7 days and 1 second old
     19: "send",       # private, 21 days old, written in the ISO form with an offset
+    20: "new",        # private, exactly 7 days old: not MORE than 7 days (P6 A; ruling 2026-12-21)
     13: "new",        # private, 1 second short of 7 days
     14: "new",        # private, 1 day old
     15: "blocked",    # private, 30 days old, blocked
@@ -79,6 +80,7 @@ def _cohort(db: Database) -> None:
     _chat(db, 11, _stamp(SEND_AT - 8 * DAY))
     _chat(db, 12, _stamp(SEND_AT - 7 * DAY - SECOND))
     _chat(db, 19, (SEND_AT - 21 * DAY).isoformat(timespec="seconds"))
+    _chat(db, 20, _stamp(SEND_AT - 7 * DAY))
     _chat(db, 13, _stamp(SEND_AT - 7 * DAY + SECOND))
     _chat(db, 14, _stamp(SEND_AT - DAY))
     _chat(db, 15, old, blocked=True)
@@ -117,15 +119,17 @@ def test_the_audience_picks_exactly_the_approved_cohort(tmp_db: Database) -> Non
     reasons = broadcast.audience_reasons(tmp_db.path, AUDIENCE, _stamp(SEND_AT))
     assert dict(reasons) == COHORT
     assert broadcast.audience_breakdown(reasons) == {
-        "send": 3, "blocked": 2, "paused": 1, "group": 2, "new": 2, "unparsed": 1}
+        "send": 3, "blocked": 2, "paused": 1, "group": 2, "new": 3, "unparsed": 1}
 
 
-def test_the_seven_day_edge_is_one_second_either_way(tmp_db: Database) -> None:
+def test_the_seven_day_edge_is_strict(tmp_db: Database) -> None:
+    """P6 A: "more than 7 days". 7 days and 1 second is sent; exactly 7 days and 1 second short of
+    it are `new` (ruling 2026-12-21: `julianday(created_at) < julianday(<send time>) - 7`)."""
     _cohort(tmp_db)
     reasons = dict(broadcast.audience_reasons(tmp_db.path, AUDIENCE, _stamp(SEND_AT)))
-    assert (reasons[12], reasons[13]) == ("send", "new")
-    later = dict(broadcast.audience_reasons(tmp_db.path, AUDIENCE, _stamp(SEND_AT + 2 * SECOND)))
-    assert later[13] == "send", "two seconds later the same chat is older than 7 days"
+    assert (reasons[12], reasons[20], reasons[13]) == ("send", "new", "new")
+    later = dict(broadcast.audience_reasons(tmp_db.path, AUDIENCE, _stamp(SEND_AT + SECOND)))
+    assert (later[20], later[13]) == ("send", "new"), "one second later exactly 7 days is past"
 
 
 async def test_a_send_reaches_exactly_the_audience_with_its_entities(
@@ -151,7 +155,7 @@ async def test_the_dry_run_counts_every_exclusion_by_reason(
     dry = await broadcast.send_broadcast_async(
         bot, tmp_db, "hi", "t_dry", dry_run=True, audience=AUDIENCE)  # type: ignore[arg-type]
     assert dry["status"] == "dry_run" and dry["would_send"] == 3
-    assert dry["excluded"] == {"blocked": 2, "paused": 1, "group": 2, "new": 2, "unparsed": 1}
+    assert dry["excluded"] == {"blocked": 2, "paused": 1, "group": 2, "new": 3, "unparsed": 1}
     assert bot.sends == []
 
 
@@ -259,7 +263,7 @@ def test_the_commands_stay_plain_text() -> None:
 # ── the script: verdicts ────────────────────────────────────────────────────────────────────────
 
 DRY_LINE: Final = ("ANNOUNCE_DRY_RUN would_send=3 excluded_blocked=2 excluded_paused=1 "
-                   "excluded_group=2 excluded_new=2 excluded_unparsed=1")
+                   "excluded_group=2 excluded_new=3 excluded_unparsed=1")
 SENT_RE: Final = (r"^ANNOUNCE_SENT sent=3 skipped=0 failed=0 "
                   r"event_id=announce_check_forgiving:\d{4}-\d{2}-\d{2}:[0-9a-f]{8}$")
 

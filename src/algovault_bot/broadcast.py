@@ -171,15 +171,16 @@ EXCLUSION_REASONS: Final = ("blocked", "paused", "group", "new", "unparsed")
 
 #: Each subscriber's ONE reason. The WHENs are tried in order and a chat takes the first that
 #: applies, so every chat is counted once. Private = `chat_id > 0`. A `created_at` that
-#: `julianday` cannot read is `unparsed` and never sent. The age rule is
-#: `julianday(created_at) <= julianday(<send time>) - <min_age_days>`.
+#: `julianday` cannot read is `unparsed` and never sent. The age rule is STRICT — "more than 7
+#: days" (P6 A; ruling 2026-12-21): `julianday(created_at) < julianday(<send time>) -
+#: <min_age_days>`, so a chat exactly `min_age_days` old is `new`.
 _AUDIENCE_SQL: Final = (
     "SELECT chat_id, CASE"
     " WHEN bot_blocked_at IS NOT NULL THEN 'blocked'"
     " WHEN paused_at IS NOT NULL THEN 'paused'"
     " WHEN chat_id <= 0 THEN 'group'"
     " WHEN julianday(created_at) IS NULL THEN 'unparsed'"
-    " WHEN julianday(created_at) <= julianday(:send_at) - :min_age_days THEN 'send'"
+    " WHEN julianday(created_at) < julianday(:send_at) - :min_age_days THEN 'send'"
     " ELSE 'new' END"
     " FROM subscribers ORDER BY chat_id"
 )
@@ -188,7 +189,7 @@ _AUDIENCE_SQL: Final = (
 @dataclass(frozen=True)
 class Audience:
     """An announcement's cohort: private chats (group chats never), neither blocked nor paused,
-    whose ``subscribers.created_at`` is at least ``min_age_days`` before the send."""
+    whose ``subscribers.created_at`` is MORE than ``min_age_days`` before the send."""
 
     min_age_days: int
 
