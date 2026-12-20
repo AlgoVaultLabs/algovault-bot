@@ -170,29 +170,41 @@ _FILLER: Final = frozenset({
     "order", "please", "pls", "perp", "perps", "position", "size", "the", "to", "trade", "usd",
     "usdc", "usdt", "with", "x",
 })
-#: A stop marker: the number right after it — spaced (`sl 2`), attached (`sl2`, `stop1.5%`) or
-#: after `:`/`=` — is the stop %, read by `parse_value("stop", …)` like the stop prompt's reply.
-#: A target marker: it and its number are skipped. No marker is ever the coin. The two-word forms
-#: (`stop loss`, `take profit`) are joined into the hyphenated one by `_tokens`.
+_NUM: Final = r"\d[\d,]*(?:\.\d+)?"
+# ── THE GRAMMAR (TG-CHECK-W1-R2, CH-G) — closed: every token is exactly one of these ────────────
+# G1 TOKENS: whitespace words; `stop loss` / `take profit` join into one token; a VALUE-SHAPED or
+#    marked token is never split on its comma (`_tokens`).
+# G2 VALUE-SHAPED: digits with `,`/`.`, an optional `$`, then an optional `k`, `x`, `%` or usd
+#    suffix (`k` may precede the usd suffix: `2.5kusd`), or an `x` prefix. Tickers (`1INCH`,
+#    `1000PEPE`, `SLP`, `XRP`) are not. Shaped counts whether or not a reader accepts the value.
+# G3 MARKERS: stop — sl, stop, stop loss, stop-loss, stoploss; target — tp, target, take profit,
+#    take-profit. Any case, an optional `:`/`=`. A marker takes its attached value, else the next
+#    token if VALUE-SHAPED (a lone `:`/`=` between them is skipped), else nothing.
+# G4 A marker ALWAYS consumes its value: a stop → parse_value("stop", v) (None → no stop); a target
+#    → dropped. A marked value never reaches the size or the leverage.
+# G5 An unmarked VALUE-SHAPED token: an `x` form → parse_value("leverage"); a `%` form → ignored;
+#    anything else → parse_value("size"). The three readers are the only value parsers.
+# G6 Coin and side as before; a marker or a VALUE-SHAPED token is never a coin candidate.
+_VALUE_BODY: Final = rf"(?:\$?{_NUM}(?:x|%|k?(?:\$|usd|usdt|usdc)?)|x{_NUM})"
+_VALUE_SHAPED: Final = re.compile(rf"^{_VALUE_BODY}$")
+_LEVERAGE_SHAPED: Final = re.compile(rf"^(?:\$?{_NUM}x|x{_NUM})$")
 _STOP_MARKERS: Final = ("stop-loss", "stoploss", "stop", "sl")
 _TARGET_MARKERS: Final = ("take-profit", "target", "tp")
+#: The two-word markers, joined by `_tokens` into their hyphenated form (`stop loss2` → `stop-loss2`).
 _TWO_WORD_MARKERS: Final[dict[str, str]] = {"stop": "loss", "take": "profit"}
-_NUM: Final = r"\d[\d,]*(?:\.\d+)?"
-#: A number as a stop is typed: `2`, `1.5%`, `1,5`, `2,5%`.
-_MARKED_VALUE: Final = re.compile(rf"^{_NUM}%?$")
+_SEP: Final = r"[:=]"
 _MARKER_TOKEN: Final = re.compile(
-    rf"^(?P<m>{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS))})[:=]?(?P<v>{_NUM}%?)?$"
+    rf"^(?P<m>{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS))}){_SEP}?(?P<v>{_VALUE_BODY})?$"
 )
-_SIZE_TOKEN: Final = re.compile(rf"^\$?(?P<n>{_NUM})(?P<k>k)?(?:\$|usd|usdt|usdc)?$")
-_LEVERAGE_TOKEN: Final = re.compile(rf"^(?:x(?P<a>{_NUM})|(?P<b>{_NUM})x)$")
-_TIMEFRAME_TOKEN: Final = re.compile(r"^\d+[mhdw]$")
-#: A token `parse_value` reads whole — a size, a leverage, a percent, or any of them attached to a
-#: marker (`2,5k`, `1,5x`, `x1,5`, `1,5%`, `sl1,5%`, `loss2`). `_tokens` never splits one on its
-#: comma: a decimal comma is part of the number (review 2: `1,5%` was read as 1).
+#: The token after a bare marker that is its value: VALUE-SHAPED, optionally led by `:`/`=`.
+_NEXT_VALUE: Final = re.compile(rf"^{_SEP}?(?P<v>{_VALUE_BODY})$")
+#: A token `_tokens` never splits on its comma: a value, or a value attached to a marker or to the
+#: second word of a two-word marker (`sl1,5%`, `loss2,5`), or led by `:`/`=`.
 _WHOLE_TOKEN: Final = re.compile(
-    rf"^(?:(?:{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS + ('loss', 'profit')))})[:=]?)?"
-    rf"(?:\$?{_NUM}(?:k|x|%)?(?:\$|usd|usdt|usdc)?|x{_NUM})$"
+    rf"^(?:(?:{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS + ('loss', 'profit')))})"
+    rf"{_SEP}?|{_SEP})?{_VALUE_BODY}$"
 )
+_TIMEFRAME_TOKEN: Final = re.compile(r"^\d+[mhdw]$")
 _COIN_TOKEN: Final = re.compile(r"^[A-Z0-9][A-Z0-9.\-]*$")
 _QUOTE_SUFFIX: Final = re.compile(r"[-/]?(?:USDT|USDC|USD|PERP)$")
 
@@ -269,8 +281,8 @@ def _coin_of(token: str) -> str | None:
 
 
 def _tokens(words: list[str]) -> list[str]:
-    """Whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`), with
-    `10 x` and `x 10` joined into one leverage token and `stop loss` / `take profit` into one
+    """G1: whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`),
+    with `10 x` and `x 10` joined into one leverage token and `stop loss` / `take profit` into one
     marker (`stop loss2` → `stop-loss2`)."""
     out: list[str] = []
     for word in " ".join(words).split():
@@ -329,13 +341,12 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
     """`/check`'s words → a draft, forgivingly (copy v3, "Typing is forgiving").
 
     Any order, any case. `buy`/`sell` are long/short, and a one-letter slip of `long` or `short`
-    still counts. A number is the size (`500`, `2k`, `$2,000`), `10x` the leverage, and a number
-    after a stop marker (`sl`, `stop`, `stop loss`, `stop-loss`, `stoploss`; spaced or attached)
-    the stop %, read by `parse_value("stop", …)` as the stop prompt reads it; a target marker
-    (`tp`, `target`, `take profit`, `take-profit`) and its number are skipped. Words it does not know are ignored: when several could be the coin, a coin the warm
+    still counts. Values follow THE GRAMMAR above (G1–G6): a marker always consumes its value, a
+    stop through `parse_value("stop", …)`; an unmarked value goes to the size or the leverage
+    reader. Words it does not know are ignored: when several could be the coin, a coin the warm
     asset universe lists wins, then one of QUICK_COINS or `known` (the chat's watched coins), then
-    the first. A value the tool would refuse is ignored too, so the default stands — the answer's
-    first line shows what was checked.
+    the first. A value a reader refuses is ignored too, so the default stands — the answer's first
+    line shows what was checked.
     """
     tokens = _tokens(words)
     exact_side = next((s for t in tokens if (s := _side_of(t, typos=False))), None)
@@ -349,12 +360,12 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
         token = tokens[i]
         low = token.lower()
         i += 1
-        if marker := _MARKER_TOKEN.fullmatch(low):
+        if marker := _MARKER_TOKEN.fullmatch(low):  # G3/G4
             value = marker.group("v")
             if value is None and i < len(tokens) and tokens[i] in (":", "="):
                 i += 1
-            if value is None and i < len(tokens) and _MARKED_VALUE.fullmatch(tokens[i]):
-                value = tokens[i]
+            if value is None and i < len(tokens) and (nxt := _NEXT_VALUE.fullmatch(tokens[i].lower())):
+                value = nxt.group("v")
                 i += 1
             if value is not None and marker.group("m") in _STOP_MARKERS and stop is None:
                 stop = parse_value("stop", value)
@@ -364,14 +375,14 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
         if exact_side is None and side is None and (typo := _side_of(token, typos=True)):
             side = typo
             continue
-        if m := _LEVERAGE_TOKEN.fullmatch(low):
-            if leverage is None:
-                leverage = _in_range("leverage", _number(m.group("a") or m.group("b")))
-            continue
-        if m := _SIZE_TOKEN.fullmatch(low):
-            if size is None:
-                raw = _number(m.group("n"))
-                size = _in_range("size", None if raw is None else raw * (1000 if m.group("k") else 1))
+        if _VALUE_SHAPED.fullmatch(low):  # G5
+            if low.endswith("%"):
+                continue
+            if _LEVERAGE_SHAPED.fullmatch(low):
+                if leverage is None:
+                    leverage = parse_value("leverage", low)
+            elif size is None:
+                size = parse_value("size", low)
             continue
         if _TIMEFRAME_TOKEN.fullmatch(low) or low in _FILLER:
             continue
@@ -383,7 +394,7 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
     )
 
 
-_VALUE_NUMBER: Final = re.compile(rf"(?P<n>{_NUM})\s*(?P<k>k\b)?")
+_VALUE_NUMBER: Final = re.compile(rf"(?P<n>{_NUM})\s*(?P<k>k(?:\b|(?=usd)))?")
 
 
 def parse_value(field: Field, text: str) -> float | None:

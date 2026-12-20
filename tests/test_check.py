@@ -867,6 +867,13 @@ PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None,
     ("BTC long sl: 2", ("BTC", "long", 1000, None, 2)),
     ("BTC long 1,5x", ("BTC", "long", 1000, 1.5, None)),      # the leverage prompt reads 1.5 too
     ("BTC long 2,5k", ("BTC", "long", 2500, None, None)),
+    # review 3 (R2, G4): a marker always consumes its value; it never reaches the size
+    ("BTC long sl 95k", ("BTC", "long", 1000, None, None)),
+    ("BTC long tp 105k sl 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long take profit $110k", ("BTC", "long", 1000, None, None)),
+    ("BTC long 2k sl 95k", ("BTC", "long", 2000, None, None)),
+    ("BTC long sl $95,000", ("BTC", "long", 1000, None, None)),
+    ("BTC long stop = 2", ("BTC", "long", 1000, None, 2)),
 ]
 
 
@@ -1629,3 +1636,99 @@ async def test_the_cap_is_per_chat(bot: _Bot, monkeypatch: pytest.MonkeyPatch) -
         await bot.say(4196, "/check ZZZ long")
     await bot.say(4197, "/check ZZZ long")
     assert len(tool.calls) == 6
+
+
+
+# ── TG-CHECK-W1-R2, CH-G: ONE closed grammar for the typed line (G1–G7) ─────────────────────────
+
+#: G2's VALUE-SHAPED examples, and copy v3 §7's size, leverage and stop forms.
+G2_FORMS: Final = (
+    "2500", "2,500", "$2,500", "2.5k", "2,5k", "$2k", "2500usd", "95k", "$95,000",
+    "3x", "x3", "1,5x", "1,5%", "80",
+)
+COPY_FORMS: Final = (
+    "2500", "2,500", "$2,500", "2.5k", "2500 usd",       # size
+    "3", "3x", "3X", "x3", "3 x",                         # leverage
+    "1.5", "1.5%", "1,5", "stop 1.5", "sl 1.5",           # stop
+)
+GRAMMAR_FORMS: Final = tuple(dict.fromkeys(G2_FORMS + COPY_FORMS))
+#: How a form is joined to its marker: attached, spaced, `:` and `=` (each tight and spaced).
+JOINERS: Final = ("", " ", ":", ": ", " : ", " :", "=", "= ", " = ")
+_STOP_WORDS_OF_FORMS: Final = ("stop ", "sl ")
+
+
+def _marked_lines(marker: str, form: str) -> list[str]:
+    joiners = JOINERS if not form.startswith(_STOP_WORDS_OF_FORMS) else (" ", ": ", " : ", "= ", " = ")
+    lines = []
+    for j in joiners:
+        marked = f"{marker}{j}{form}"
+        lines += [f"{marked} BTC long", f"BTC {marked} long", f"BTC long {marked}"]
+    return lines
+
+
+@pytest.mark.parametrize("marker", STOP_MARKERS + TARGET_MARKERS)
+@pytest.mark.parametrize("form", GRAMMAR_FORMS)
+def test_grammar_property_1_a_marked_value_never_reaches_the_size_or_the_leverage(
+    marker: str, form: str
+) -> None:
+    """G3/G4: whatever the marker, the join and the place, the size stays $1,000 and the leverage
+    unset. Under a stop marker the stop is parse_value("stop", form); under a target marker there
+    is none (unless the form itself is a stop, like `sl 1.5`)."""
+    if marker in STOP_MARKERS or form.startswith(_STOP_WORDS_OF_FORMS):
+        want_stop = parse_value("stop", form)
+    else:
+        want_stop = None
+    for line in _marked_lines(marker, form):
+        got = parse_line(line.split())
+        assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == (
+            "BTC", "long", 1000, None, want_stop,
+        ), line
+
+
+#: G5: each unmarked form and the reader it routes to (written out, not derived from the code).
+UNMARKED_KIND: Final[dict[str, str]] = {
+    "2500": "size", "2,500": "size", "$2,500": "size", "2.5k": "size", "2,5k": "size",
+    "$2k": "size", "2500usd": "size", "95k": "size", "$95,000": "size", "80": "size",
+    "2500 usd": "size", "3": "size", "1.5": "size", "1,5": "size", "2.5kusd": "size",
+    "0": "size", "200,000,000": "size",
+    "3x": "leverage", "x3": "leverage", "1,5x": "leverage", "3X": "leverage", "3 x": "leverage",
+    "$5x": "leverage", "500x": "leverage",
+    "1,5%": "none", "1.5%": "none", "$5%": "none",
+}
+
+
+def test_grammar_property_2_covers_every_unmarked_form() -> None:
+    marked = {f for f in GRAMMAR_FORMS if f.startswith(_STOP_WORDS_OF_FORMS)}
+    assert set(GRAMMAR_FORMS) - marked <= set(UNMARKED_KIND)
+
+
+@pytest.mark.parametrize("form,kind", sorted(UNMARKED_KIND.items()))
+def test_grammar_property_2_an_unmarked_value_reads_as_its_reader_reads_it(
+    form: str, kind: str
+) -> None:
+    got = parse_line(f"BTC long {form}".split())
+    size = parse_value("size", form) if kind == "size" else None
+    leverage = parse_value("leverage", form) if kind == "leverage" else None
+    assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == (
+        "BTC", "long", 1000 if size is None else size, leverage, None,
+    )
+
+
+@pytest.mark.parametrize("token", [*G2_FORMS, "$5x", "2.5kusd", "sl95k", "tp$110k", "stop-loss:2,5%"])
+def test_grammar_value_shaped_and_marked_tokens_are_never_split(token: str) -> None:
+    assert check._tokens([token]) == [token]
+
+
+@pytest.mark.parametrize("line,coin", [
+    ("1INCH long", "1INCH"), ("1000PEPE short", "1000PEPE"), ("SLP long", "SLP"), ("XRP long", "XRP"),
+    ("long 95k", None), ("long sl 2", None), ("long $5x", None),
+])
+def test_grammar_markers_and_value_shaped_tokens_are_never_coins(line: str, coin: str | None) -> None:
+    assert parse_line(line.split()).coin == coin
+
+
+def test_the_size_reader_reads_thousands_before_a_usd_suffix_as_the_line_always_did() -> None:
+    """R2 routes every size through parse_value("size"); W1's line read `2.5kusd` as $2,500, so
+    the reader does too (G5: exactly as W1 reads it)."""
+    for text in ("2.5kusd", "2.5kUSDT", "$2.5kusdc", "2.5k usd", "2.5k"):
+        assert parse_value("size", text) == 2500, text
