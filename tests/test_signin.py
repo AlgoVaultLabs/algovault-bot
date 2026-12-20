@@ -208,13 +208,13 @@ def _prompt_reply(text: str, **kw: Any) -> _Msg:
     return _Msg(text, reply_to=prompt, **kw)
 
 
-# ── B1 — the command, 14 -> 15 ─────────────────────────────────────────────
+# ── B1 — the command, 14 -> 15 (16 since TG-STOP-PAUSE-W1 added /stop) ─────────────────────
 
 
-def test_B1_signin_joins_the_curated_commands_making_fifteen() -> None:
+def test_B1_signin_joins_the_curated_commands() -> None:
     by_name = {c.command: c.description for c in CURATED_COMMANDS}
     assert by_name["signin"] == "🔑 Sign in with your API key"
-    assert len(CURATED_COMMANDS) == 15
+    assert len(CURATED_COMMANDS) == 16
     names = [c.command for c in CURATED_COMMANDS]
     assert names.index("signin") < names.index("help")
 

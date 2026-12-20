@@ -363,6 +363,7 @@ def help_message(monthly_total: int, daily_total: int) -> str:
     "🧹 /unwatchall                    clear everything\n"
     "🔕 /unscanwatch                   tap a scan digest to stop it\n"
     "🧹 /unscanwatchall                stop every scan digest\n"
+    f"{HELP_STOP_LINE}\n"
     "🎁 /referral                      invite friends, earn rewards\n"
     "\n"
     "Power moves:\n"
@@ -837,3 +838,31 @@ def link_could_not_verify_message() -> str:
         "not your key.\n"
         "Nothing has changed here. Please tap the link again in a few minutes."
     )
+
+
+# ── TG-STOP-PAUSE-W1 — `/stop` pauses every message the bot sends on its own ───────────────
+#
+# Copy approved by Mr.1 2026-12-20 (vault `Prompt/ARC-TG-CHECK-copy-T2.md`, "P1 Ok"). Byte-exact:
+# `tests/test_stop_pause.py` pins every string below. Replies to the chat's own commands still
+# come while paused; only pushes are refused, at `outbound.py`.
+
+#: The `/` menu and Menu-button description (`handlers.CURATED_COMMANDS`).
+STOP_COMMAND_DESCRIPTION: Final = "Pause my messages (your watches stay)"
+#: The reply to `/stop` from a running chat. Sent with `keyboards.resume_kb`.
+STOP_PAUSED: Final = (
+    "⏸️ Paused. I won't message you on my own — no alerts, scan digests or notices — until you "
+    "resume. Your watches are kept.\n"
+    "\n"
+    "Tap Resume or send /start to turn messages back on."
+)
+#: The reply to `/stop` from a chat that is already paused. Sent with `keyboards.resume_kb`.
+STOP_ALREADY_PAUSED: Final = (
+    "You're already paused. Tap Resume or send /start to turn messages back on."
+)
+#: After the Resume button, or a bare `/start` from a paused chat (instead of the welcome).
+#: A stale Resume tap answers this too.
+RESUMED: Final = "▶️ Resumed. Your alerts are back on.\n📋 See your picks → /list"
+#: The one button on both `/stop` replies.
+RESUME_BUTTON_LABEL: Final = "▶️ Resume"
+#: The `/help` line, under `━━ Manage ━━`.
+HELP_STOP_LINE: Final = "⏸️ /stop    pause my messages (your watches stay) · /start resumes"

@@ -18,6 +18,7 @@ import json
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -519,3 +520,240 @@ def test_every_push_lane_reaches_telegram_only_through_the_seam() -> None:
         assert "outbound.push_" in src, fn.__name__
         assert "bot.send_" not in src, fn.__name__
 
+
+
+# ══ CH2 — the copy (approved 2026-12-20, `Prompt/ARC-TG-CHECK-copy-T2.md`), pinned byte-exact ══
+
+from types import SimpleNamespace  # noqa: E402
+
+from telegram import Message as TgMessage  # noqa: E402
+from telegram.ext import CallbackQueryHandler, CommandHandler  # noqa: E402
+
+from algovault_bot import handlers, keyboards, messages  # noqa: E402
+
+COPY_STOP = (
+    "⏸️ Paused. I won't message you on my own — no alerts, scan digests or notices — until you "
+    "resume. Your watches are kept.\n\nTap Resume or send /start to turn messages back on."
+)
+COPY_ALREADY = "You're already paused. Tap Resume or send /start to turn messages back on."
+COPY_RESUMED = "▶️ Resumed. Your alerts are back on.\n📋 See your picks → /list"
+COPY_HELP_LINE = "⏸️ /stop    pause my messages (your watches stay) · /start resumes"
+
+
+class _Msg:
+    def __init__(self, chat_id: int) -> None:
+        self.chat = SimpleNamespace(id=chat_id, type="private")
+        self.text = ""
+        self.replies: list[tuple[str, Any, dict[str, Any]]] = []
+
+    async def reply_text(self, text: str, reply_markup: Any = None, **kw: Any) -> None:
+        self.replies.append((text, reply_markup, kw))
+
+    async def delete(self) -> None:
+        return None
+
+
+def _update(msg: _Msg) -> SimpleNamespace:
+    return SimpleNamespace(
+        message=msg, effective_chat=msg.chat, callback_query=None,
+        effective_user=SimpleNamespace(username="tester", language_code="en"),
+    )
+
+
+class _App:
+    def __init__(self) -> None:
+        self.captured: list[Any] = []
+
+    def add_handler(self, handler: Any, group: int = 0) -> None:
+        self.captured.append(handler)
+
+
+def _registered(db: Database) -> list[Any]:
+    app = _App()
+    handlers.register_handlers(app, db)  # type: ignore[arg-type]
+    return app.captured
+
+
+def _command(db: Database, name: str) -> Any:
+    hits = [h for h in _registered(db) if isinstance(h, CommandHandler) and name in h.commands]
+    assert len(hits) == 1, f"/{name} must be registered exactly once"
+    return hits[0].callback
+
+
+def _resume_handler(db: Database) -> CallbackQueryHandler:
+    hits = [
+        h for h in _registered(db)
+        if isinstance(h, CallbackQueryHandler) and h.pattern is not None
+        and h.pattern.match("pause:resume")
+    ]
+    assert len(hits) == 1, "exactly one handler routes pause:resume"
+    return hits[0]
+
+
+async def _say(db: Database, command: str, chat_id: int, args: list[str] | None = None) -> _Msg:
+    msg = _Msg(chat_id)
+    await _command(db, command)(_update(msg), SimpleNamespace(args=args or [], user_data={}))
+    return msg
+
+
+def _button(markup: Any) -> tuple[str, str]:
+    (row,) = markup.inline_keyboard
+    (btn,) = row
+    return btn.text, btn.callback_data
+
+
+def test_the_copy_constants_are_the_approved_bytes() -> None:
+    assert messages.STOP_PAUSED == COPY_STOP
+    assert messages.STOP_ALREADY_PAUSED == COPY_ALREADY
+    assert messages.RESUMED == COPY_RESUMED
+    assert messages.RESUME_BUTTON_LABEL == "▶️ Resume"
+    assert messages.HELP_STOP_LINE == COPY_HELP_LINE
+
+
+def test_the_menu_entry_and_its_position() -> None:
+    names = [c.command for c in handlers.CURATED_COMMANDS]
+    by_name = {c.command: c.description for c in handlers.CURATED_COMMANDS}
+    assert by_name["stop"] == "Pause my messages (your watches stay)"
+    assert names.index("stop") == names.index("unscanwatchall") + 1
+    assert len(names) == 16 and len(set(names)) == 16
+
+
+def test_the_resume_button_and_its_route() -> None:
+    assert _button(keyboards.resume_kb()) == ("▶️ Resume", "pause:resume")
+    assert keyboards.RESUME_CALLBACK == "pause:resume"
+    assert len(keyboards.RESUME_CALLBACK.encode()) <= 64
+
+
+def test_the_help_line_sits_under_manage_after_unscanwatchall() -> None:
+    from algovault_bot.messages import help_message
+
+    lines = help_message(200, 100).split("\n")
+    i = lines.index(COPY_HELP_LINE)
+    assert lines[i - 1].startswith("🧹 /unscanwatchall")
+    assert lines.index("━━ Manage ━━") < i
+    golden = (
+        Path(__file__).resolve().parent / "fixtures" / "allowance_copy" / "help_200_100.golden.txt"
+    ).read_text(encoding="utf-8")
+    assert COPY_HELP_LINE + "\n" in golden
+
+
+async def test_stop_pauses_with_the_approved_reply_and_keeps_watches(tmp_db: Database) -> None:
+    tmp_db.upsert_subscriber(61, "u", "en")
+    tmp_db.add_watch(61, "BTC", "4h", "BINANCE", "calls")
+    msg = await _say(tmp_db, "stop", 61)
+    ((text, markup, _kw),) = msg.replies
+    assert text == COPY_STOP
+    assert _button(markup) == ("▶️ Resume", "pause:resume")
+    assert tmp_db.is_paused(61) and tmp_db.count_watches(61) == 1
+
+
+async def test_stop_from_a_chat_with_no_row_creates_and_pauses_it(tmp_db: Database) -> None:
+    msg = await _say(tmp_db, "stop", 62)
+    assert msg.replies[0][0] == COPY_STOP and tmp_db.is_paused(62)
+
+
+async def test_stop_while_paused_answers_already_paused(tmp_db: Database) -> None:
+    _paused(tmp_db, 63)
+    msg = await _say(tmp_db, "stop", 63)
+    ((text, markup, _kw),) = msg.replies
+    assert text == COPY_ALREADY
+    assert _button(markup) == ("▶️ Resume", "pause:resume")
+
+
+class _CbMessage(TgMessage):
+    """A real `telegram.Message` subclass, so the handler's `isinstance(.., Message)` fallback
+    is exercised for real."""
+
+    def __init__(self, chat_id: int) -> None:
+        super().__init__(
+            message_id=1, date=datetime.now(timezone.utc),
+            chat=SimpleNamespace(id=chat_id, type="private"),  # type: ignore[arg-type]
+        )
+        object.__setattr__(self, "replies", [])
+
+    async def reply_text(self, text: str, reply_markup: Any = None, **kw: Any) -> None:  # type: ignore[override]
+        self.replies.append(text)  # type: ignore[attr-defined]
+
+
+class _Query:
+    def __init__(self, chat_id: int, *, edit_fails: bool = False) -> None:
+        self.data = "pause:resume"
+        self.message = _CbMessage(chat_id)
+        self.from_user = SimpleNamespace(id=chat_id)
+        self.answered = False
+        self.edits: list[str] = []
+        self._edit_fails = edit_fails
+
+    async def answer(self, *a: Any, **k: Any) -> None:
+        self.answered = True
+
+    async def edit_message_text(self, text: str, **kw: Any) -> None:
+        if self._edit_fails:
+            raise RuntimeError("Message can't be edited")
+        self.edits.append(text)
+
+
+async def _tap_resume(db: Database, chat_id: int, **kw: Any) -> _Query:
+    q = _Query(chat_id, **kw)
+    upd = SimpleNamespace(callback_query=q, effective_chat=q.message.chat, message=None)
+    await _resume_handler(db).callback(upd, SimpleNamespace())
+    return q
+
+
+async def test_resume_tap_resumes_and_answers_the_resumed_text(tmp_db: Database) -> None:
+    _paused(tmp_db, 64)
+    q = await _tap_resume(tmp_db, 64)
+    assert q.answered and q.edits == [COPY_RESUMED]
+    assert tmp_db.is_paused(64) is False
+
+
+async def test_a_stale_resume_tap_answers_the_resumed_text(tmp_db: Database) -> None:
+    tmp_db.upsert_subscriber(65, "u", "en")
+    q = await _tap_resume(tmp_db, 65)
+    assert q.edits == [COPY_RESUMED] and tmp_db.is_paused(65) is False
+
+
+async def test_an_uneditable_resume_message_still_gets_the_answer(tmp_db: Database) -> None:
+    _paused(tmp_db, 66)
+    q = await _tap_resume(tmp_db, 66, edit_fails=True)
+    assert q.message.replies == [COPY_RESUMED]  # type: ignore[attr-defined]
+    assert tmp_db.is_paused(66) is False
+
+
+async def test_bare_start_while_paused_answers_resumed_instead_of_the_welcome(
+    tmp_db: Database,
+) -> None:
+    _paused(tmp_db, 67)
+    with tmp_db._cursor() as cur:
+        cur.execute("UPDATE subscribers SET bot_blocked_at = '2026-12-01 00:00:00' WHERE chat_id = 67")
+    msg = await _say(tmp_db, "start", 67)
+    assert [r[0] for r in msg.replies] == [COPY_RESUMED]
+    assert msg.replies[0][1] is None
+    assert tmp_db.is_paused(67) is False
+    assert tmp_db.get_subscriber(67)["bot_blocked_at"] is None, "/start still clears the block"
+
+
+async def test_bare_start_from_a_running_chat_is_the_welcome_unchanged(tmp_db: Database) -> None:
+    tmp_db.upsert_subscriber(68, "u", "en")
+    msg = await _say(tmp_db, "start", 68)
+    expected = handlers.handle_start(tmp_db, 68, "tester", "en")
+    assert msg.replies[0][0] == expected and COPY_RESUMED not in expected
+    assert msg.replies[0][1] is not None, "the welcome keeps its menu"
+
+
+async def test_start_with_a_payload_while_paused_resumes_then_runs_the_payload_flow(
+    tmp_db: Database,
+) -> None:
+    # the sign-in payload: the prompt, as today — never the resumed text
+    _paused(tmp_db, 69)
+    msg = await _say(tmp_db, "start", 69, ["signin"])
+    assert tmp_db.is_paused(69) is False
+    assert msg.replies and msg.replies[0][0].startswith(messages.SIGNIN_PROMPT_FIRST_LINE)
+    assert all(r[0] != COPY_RESUMED for r in msg.replies)
+
+    # a source-only payload: the welcome, as today, and the source recorded
+    _paused(tmp_db, 70)
+    msg = await _say(tmp_db, "start", 70, ["src_devto"])
+    assert tmp_db.is_paused(70) is False
+    assert msg.replies[0][0] == handlers.handle_start(tmp_db, 70, "tester", "en")
+    assert tmp_db.get_acquisition_source(70) == "devto"

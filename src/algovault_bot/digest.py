@@ -171,6 +171,10 @@ class DigestMetrics:
     moments_never_configured_24h: int = 0
     #: Of the reported blocks: a delivery to that chat in the 24 h before the moment.
     moments_delivery_before_24h: int = 0
+    # TG-STOP-PAUSE-W1 — chats paused by `/stop` RIGHT NOW (`db.count_paused_subscribers`): a
+    # point-in-time state, like `walled_now`, not a 24h window. Defaulted and last, and NOT bridged
+    # to `bot_daily_metrics` (same ruling as the fields above).
+    paused: int = 0
 
 
 # ── GROWTH-TG-STARS-DEMAND-PROBE-W1 R4: the demand probe's readout ───────────────────────────
@@ -382,6 +386,7 @@ def compute_digest_metrics(db: Database) -> DigestMetrics:
         moments_unblocked_24h=moments.unblocked,
         moments_never_configured_24h=moments.never_configured,
         moments_delivery_before_24h=moments.delivery_24h_before,
+        paused=db.count_paused_subscribers(),
         walled_now=walled_now,
         walled_silent=walled_silent,
         walled_paid=walled_paid,
@@ -414,6 +419,9 @@ def _format_digest(m: DigestMetrics) -> str:
         f" · never set an alert {m.moments_never_configured_24h}"
         f" · delivery in the 24h before {m.moments_delivery_before_24h}"
     )
+    # TG-STOP-PAUSE-W1 — always rendered, zero too: a paused count that can silently vanish reads
+    # the same as "nobody paused".
+    lines.append(f"⏸️ Paused (/stop): {m.paused}")
     lines.extend([
         "",
         f"📝 Watchlist entries: {m.watch_total}",

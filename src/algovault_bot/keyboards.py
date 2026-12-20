@@ -29,7 +29,14 @@ from typing import TYPE_CHECKING, Final
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from .messages import SIGNUP_BASE, SignupInterval, SignupPlan, _usd, plan_signup_url
+from .messages import (
+    RESUME_BUTTON_LABEL,
+    SIGNUP_BASE,
+    SignupInterval,
+    SignupPlan,
+    _usd,
+    plan_signup_url,
+)
 from .validators import (
     EXCHANGE_DISPLAY_ORDER,
     EXCHANGES,
@@ -347,6 +354,19 @@ def open_private_chat_kb() -> InlineKeyboardMarkup:
     """B8's one button — the private chat, opened on the sign-in prompt."""
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton(OPEN_PRIVATE_CHAT_LABEL, url=SIGNIN_PRIVATE_DEEP_LINK)]]
+    )
+
+
+# ── TG-STOP-PAUSE-W1 — the ▶️ Resume button on both `/stop` replies ──────────────────────
+#: Its own `pause:` namespace, routed by `RESUME_PATTERN` in `handlers.register_handlers`.
+RESUME_CALLBACK: Final = "pause:resume"
+RESUME_PATTERN: Final = rf"^{RESUME_CALLBACK}$"
+
+
+def resume_kb() -> InlineKeyboardMarkup:
+    """The one ▶️ Resume button. Tapping it resumes the chat it was sent in."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(RESUME_BUTTON_LABEL, callback_data=RESUME_CALLBACK)]]
     )
 
 

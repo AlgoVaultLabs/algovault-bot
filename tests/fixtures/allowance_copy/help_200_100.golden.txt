@@ -46,6 +46,7 @@ Scan lenses (how to rank the top coins):
 🧹 /unwatchall                    clear everything
 🔕 /unscanwatch                   tap a scan digest to stop it
 🧹 /unscanwatchall                stop every scan digest
+⏸️ /stop    pause my messages (your watches stay) · /start resumes
 🎁 /referral                      invite friends, earn rewards
 
 Power moves:

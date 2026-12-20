@@ -229,6 +229,8 @@ CURATED_COMMANDS: list[BotCommand] = [
     BotCommand("unwatchall", "Clear your entire watchlist"),
     BotCommand("unscanwatch", "Stop a scan digest (tap from your list)"),
     BotCommand("unscanwatchall", "Stop all your scan digests"),
+    # TG-STOP-PAUSE-W1 — pause every bot-initiated message; watches are kept.
+    BotCommand("stop", messages.STOP_COMMAND_DESCRIPTION),
     BotCommand("referral", "Invite friends — they get bonus calls, you earn"),
     # TG-SIGNIN-W1 R1.1 — a paid subscriber signs this chat in by pasting a key (B1).
     BotCommand("signin", messages.SIGNIN_COMMAND_DESCRIPTION),
@@ -368,6 +370,37 @@ def handle_start(
         lad.free_monthly, lad.free_daily, lad.starter_price_usd, lad.starter_monthly_calls,
         lad.starter_price_usd_6month,
     )
+
+
+# ── TG-STOP-PAUSE-W1 — `/stop`, Resume, and `/start` while paused ─────────────────────────
+#
+# `/stop` writes ONE column, `subscribers.paused_at`; `outbound.py` is the only reader that
+# decides anything from it, and refuses every push to a paused chat. Replies to this chat's own
+# commands (everything in this module) are not pushes and still come. Nothing skipped while
+# paused is queued, so resuming sends nothing by itself.
+
+
+def handle_stop(db: Database, chat_id: int, username: str | None, lang_code: str | None) -> str:
+    """Pause this chat; the reply depends on whether it was already paused."""
+    db.upsert_subscriber(chat_id, username, lang_code)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return messages.STOP_PAUSED if db.pause_chat(chat_id, now) else messages.STOP_ALREADY_PAUSED
+
+
+def handle_resume(db: Database, chat_id: int) -> str:
+    """The Resume button. A stale tap (the chat is not paused) answers the same text."""
+    db.resume_chat(chat_id)
+    return messages.RESUMED
+
+
+def resume_on_start(db: Database, chat_id: int) -> bool:
+    """Every `/start` resumes. True when this one did. Fail-soft: a pause that cannot be cleared
+    must not cost the user their `/start` — `outbound` still refuses while it stands."""
+    try:
+        return db.resume_chat(chat_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning('{"event": "resume_on_start_failed", "chat_id": %d, "err": "%s"}', chat_id, str(e)[:160])
+        return False
 
 
 def link_with_key(
@@ -1587,6 +1620,10 @@ def register_handlers(app: Application, db: Database) -> None:
         # ref_ / plain branches saw prior to this wave for every link that carries
         # no source tag. The three branches are otherwise untouched.
         raw_payload = args[0] if args and isinstance(args[0], str) else ""
+        # TG-STOP-PAUSE-W1 — ANY /start resumes a paused chat. A payload (sign-in, source,
+        # referral) then runs exactly as before; only a bare /start answers "Resumed" in place of
+        # the welcome (below).
+        resumed = resume_on_start(db, chat_id)
         payload, src_raw = parse_start_payload(raw_payload)
         if src_raw is not None:
             _record_acquisition_source(chat_id, username, lang, src_raw)
@@ -1631,15 +1668,21 @@ def register_handlers(app: Application, db: Database) -> None:
             # TG-COPY-DEFAULTS-VENUES-W1 (R1/F2): WELCOME is plain text now (no HTML
             # tags) — send WITHOUT parse_mode so the plain track-record domain auto-links.
             reply = handle_start(db, chat_id, username, lang)
-            # TG-BUTTON-UX-W1 (C4): append the inline button menu.
-            # GROWTH-TG-PLAN-PICKER-W1 R4: ⬆️ Upgrade is a callback (`mnu:upgrade`) now, so the
-            # menu is static and the acquisition source is threaded at the CALLBACK instead —
-            # which is where the chat_id is, and where the picker's four URLs are actually built.
-            # TG-SIGNIN-W1 R1.1: 🔑 Sign In rides the menu for a chat that is not signed in.
-            await update.message.reply_text(
-                reply, disable_web_page_preview=True,
-                reply_markup=keyboards.main_menu_kb(signin=not _is_signed_in(chat_id)),
-            )
+            if resumed and not raw_payload:
+                # TG-STOP-PAUSE-W1 — a bare /start from a paused chat: "Resumed" INSTEAD of the
+                # welcome (approved copy). `handle_start` above still ran for its upsert + unblock.
+                await update.message.reply_text(messages.RESUMED, disable_web_page_preview=True)
+            else:
+                # TG-BUTTON-UX-W1 (C4): append the inline button menu.
+                # GROWTH-TG-PLAN-PICKER-W1 R4: ⬆️ Upgrade is a callback (`mnu:upgrade`) now, so
+                # the menu is static and the acquisition source is threaded at the CALLBACK
+                # instead — which is where the chat_id is, and where the picker's four URLs are
+                # actually built.
+                # TG-SIGNIN-W1 R1.1: 🔑 Sign In rides the menu for a chat that is not signed in.
+                await update.message.reply_text(
+                    reply, disable_web_page_preview=True,
+                    reply_markup=keyboards.main_menu_kb(signin=not _is_signed_in(chat_id)),
+                )
         # TG-WATCH-ADOPTION-BROADCAST-W1 (R1): fire the one-time first-watch
         # nudge for a 0-engagement sub right after /start. Gated by the go-live
         # flag; deduped via first_watch_nudge_sent_at (mark only on success).
@@ -2104,6 +2147,31 @@ def register_handlers(app: Application, db: Database) -> None:
         else:
             await update.message.reply_text(str(reply), disable_web_page_preview=True)
 
+    async def _stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """TG-STOP-PAUSE-W1 — pause every bot-initiated message for this chat."""
+        if update.message is None:
+            return
+        chat_id, username, lang = _user_meta(update)
+        _maybe_fire_first_command_event(db, chat_id)
+        reply = handle_stop(db, chat_id, username, lang)
+        await update.message.reply_text(reply, reply_markup=keyboards.resume_kb())
+
+    async def _on_resume(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """TG-STOP-PAUSE-W1 — the ▶️ Resume tap. Resumes the chat the button was sent in and
+        turns that message into the "Resumed" text (no button left to tap twice). A stale tap
+        answers the same text."""
+        query = update.callback_query
+        if query is None or update.effective_chat is None:
+            return
+        await query.answer()
+        text = handle_resume(db, update.effective_chat.id)
+        try:
+            await query.edit_message_text(text)
+        except Exception as e:  # noqa: BLE001 — an un-editable message still gets the answer
+            log.warning("resume callback edit failed chat_id=%s err=%s", update.effective_chat.id, e)
+            if isinstance(query.message, Message):
+                await query.message.reply_text(text)
+
     async def _unwatchall(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
             return
@@ -2244,6 +2312,9 @@ def register_handlers(app: Application, db: Database) -> None:
     )
     app.add_handler(CommandHandler("start", _start))
     app.add_handler(CommandHandler("help", _help))
+    # TG-STOP-PAUSE-W1 — /stop and its ▶️ Resume button (own `pause:` namespace).
+    app.add_handler(CommandHandler("stop", _stop))
+    app.add_handler(CallbackQueryHandler(_on_resume, pattern=keyboards.RESUME_PATTERN))
     # TG-SIGNIN-W1 R1.2 — /signin, the 🔑 Sign In button and a pasted key. The pasted-key handler
     # registers in group -1 (see `signin.build_handlers`), so it sees a key before the wizards do.
     for _handler, _group in signin.build_handlers(db, link=link_with_key):

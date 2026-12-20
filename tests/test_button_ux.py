@@ -116,6 +116,7 @@ def test_commands_curated_list_covers_all_and_is_within_telegram_limits():
     for expected in (
         "watch", "scan", "scanwatch", "unscanwatch", "regime", "call",
         "funding", "list", "unwatch", "unwatchall", "referral", "help",
+        "stop",  # TG-STOP-PAUSE-W1
     ):
         assert expected in names
     for c in CURATED_COMMANDS:

@@ -280,7 +280,56 @@ def test_block_moments_line_is_pinned_and_every_other_line_is_byte_equal(
     slot = 5 if blocked > 0 else 4
     assert lines[slot] == expected
     del lines[slot]
+    # TG-STOP-PAUSE-W1's ⏸️ line follows it (pinned in its own test below); removed here too so
+    # this stays a comparison against the pre-T1 render.
+    assert lines[slot].startswith("⏸️ Paused (/stop): ")
+    del lines[slot]
     assert "\n".join(lines) == _BASE_RENDER[blocked]
+
+
+# ── TG-STOP-PAUSE-W1 CH2 2.2 — the chats paused by /stop, one operator line ─────────────────
+
+
+@pytest.mark.parametrize("blocked", [104, 0], ids=["blocked-line-shown", "blocked-line-absent"])
+@pytest.mark.parametrize(
+    "fields,expected",
+    [({}, "⏸️ Paused (/stop): 0"), ({"paused": 7}, "⏸️ Paused (/stop): 7")],
+    ids=["zeros", "count"],
+)
+def test_paused_line_is_pinned_and_every_other_line_is_byte_equal(
+    blocked: int, fields: dict[str, int], expected: str
+) -> None:
+    """Always rendered, zero included, right after the 🚪 line. Every other line is byte-equal to
+    the render at BASE 1cd8ed8 — `_BASE_RENDER` plus the 🚪 line the test above pins."""
+    lines = digest._format_digest(_fixed_metrics(blocked, **fields)).split("\n")
+    slot = 5 if blocked > 0 else 4
+    assert lines[slot].startswith("🚪 Blocks Telegram reported (24h): ")
+    assert lines[slot + 1] == expected
+    del lines[slot + 1]
+    del lines[slot]
+    assert "\n".join(lines) == _BASE_RENDER[blocked]
+
+
+def test_compute_metrics_counts_paused_chats_now(tmp_db: Database) -> None:
+    _seed(tmp_db)
+    assert digest.compute_digest_metrics(tmp_db).paused == 0
+    tmp_db.upsert_subscriber(71, "u", "en")
+    tmp_db.upsert_subscriber(72, "u", "en")
+    tmp_db.pause_chat(71, "2026-12-20 06:00:00")
+    tmp_db.pause_chat(72, "2026-12-20 06:00:00")
+    tmp_db.resume_chat(72)
+    m = digest.compute_digest_metrics(tmp_db)
+    assert m.paused == 1
+    assert "⏸️ Paused (/stop): 1" in digest._format_digest(m)
+
+
+def test_the_paused_count_never_rides_the_bridge(tmp_db: Database) -> None:
+    """Operator-digest only: `bot_daily_metrics` and its UPSERT are untouched by this wave."""
+    _seed(tmp_db)
+    m = digest.compute_digest_metrics(tmp_db)
+    sql, params = digest._bot_metrics_upsert(m)
+    assert "paused" not in sql
+    assert sql.count("%s") == len(params)
 
 
 def _bot_form(delta: timedelta) -> str:
