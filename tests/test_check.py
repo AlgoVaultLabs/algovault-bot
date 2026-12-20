@@ -880,6 +880,25 @@ PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None,
     ("BTC long sl $2", ("BTC", "long", 1000, None, None)),
     ("BTC long $5x", ("BTC", "long", 1000, None, None)),         # ignored, as in W1
     ("long $5x", (None, "long", 1000, None, None)),               # and never a coin
+    # R2 review 1, F1: a spaced x between two numbers joins the one that reads as a leverage
+    ("BTC long $1000 x 10", ("BTC", "long", 1000, 10, None)),
+    ("BTC long $2,500 x 3", ("BTC", "long", 2500, 3, None)),
+    ("BTC long 1000 x 10", ("BTC", "long", 1000, 10, None)),
+    ("BTC long 3 x 1000", ("BTC", "long", 1000, 3, None)),
+    ("BTC long 3 x 10", ("BTC", "long", 3, 10, None)),            # both read: the right one
+    # F2: a connecting word, or the value first
+    ("BTC long sl at 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long stop loss at 95,000", ("BTC", "long", 1000, None, None)),
+    ("BTC long tp to 105k", ("BTC", "long", 1000, None, None)),
+    ("BTC long take profit around 110k", ("BTC", "long", 1000, None, None)),
+    ("BTC long with a 2% stop", ("BTC", "long", 1000, None, 2)),
+    ("BTC long 95k stop", ("BTC", "long", 1000, None, None)),
+    ("sl BTC long 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long 2% sl tp 3", ("BTC", "long", 1000, None, 2)),
+    # F3: a leading minus; a usd prefix
+    ("BTC long sl -2%", ("BTC", "long", 1000, None, 2)),
+    ("BTC long -2500", ("BTC", "long", 1000, None, None)),
+    ("BTC long usd2500", ("BTC", "long", 2500, None, None)),
 ]
 
 
@@ -1822,3 +1841,67 @@ async def test_the_stop_prompt_asks_again_on_a_price_level(
     again = _last(bot, 4198)
     assert again is not asked and again.text == "Fill Stop .. %"
     assert len(tool.calls) == 1
+
+
+
+# ── R2 review 1 — F1: a unit word joins one reader's number; a spaced x between two numbers ───────
+
+
+@pytest.mark.parametrize("words,want", [
+    (["$1000", "x", "10"], ["$1000", "x10"]),
+    (["1000", "x", "10"], ["1000", "x10"]),
+    (["3", "x", "1000"], ["3x", "1000"]),
+    (["3", "x", "10"], ["3", "x10"]),
+    (["$1000", "x"], ["$1000", "x"]),                 # {$, x} is two readers' units: no join
+    (["2500", "usd"], ["2500usd"]), (["3", "x"], ["3x"]), (["1.5", "%"], ["1.5%"]),
+    (["$", "2500"], ["$2500"]), (["sl3", "x"], ["sl3x"]), (["x", "3"], ["x3"]),
+    (["2.5", "k", "usd"], ["2.5kusd"]),
+])
+def test_a_unit_word_joins_only_one_readers_number(words: list[str], want: list[str]) -> None:
+    assert check._tokens(words) == want
+
+
+# ── R2 review 1 — F2: G3 amended; grammar property 4 ─────────────────────────────────────────────
+
+CONNECTORS: Final = ("at", "@", "is", "to", "~", "-", "->", "around", "near", "at about", "of", "=", ":")
+
+
+def _g4_stop(marker: str, form: str) -> float | None:
+    return parse_value("stop", form) if marker in STOP_MARKERS else None
+
+
+@pytest.mark.parametrize("marker", STOP_MARKERS + TARGET_MARKERS)
+@pytest.mark.parametrize("form", G2_FORMS)
+def test_grammar_property_4_a_marker_takes_its_value_across_connectors_and_in_either_order(
+    marker: str, form: str
+) -> None:
+    want = ("BTC", "long", 1000, None, _g4_stop(marker, form))
+    lines = [f"BTC long {marker} {c} {form}" for c in CONNECTORS]
+    lines += [f"{marker} {c} {form} BTC long" for c in CONNECTORS]
+    lines += [f"BTC long {form} {marker}", f"BTC long with a {form} {marker}",
+              f"{form} {marker} BTC long"]
+    for line in lines:
+        got = parse_line(line.split())
+        assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == want, line
+
+
+def test_a_marker_never_takes_a_value_past_the_next_marker() -> None:
+    got = parse_line("BTC long tp sl 2".split())
+    assert (got.size_usd, got.stop_pct) == (1000, 2)  # tp finds sl first, then looks back: nothing
+    got = parse_line("BTC long sl tp 3".split())
+    assert (got.size_usd, got.stop_pct) == (1000, None)
+
+
+# ── R2 review 1 — F3: a leading minus; a usd prefix ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("field,text,want", [
+    ("stop", "-1.5", 1.5), ("stop", "-1.5%", 1.5), ("stop", "- 1.5", 1.5),
+    ("size", "-2500", None), ("leverage", "-3", None), ("leverage", "-3x", None),
+    ("size", "usd2500", 2500), ("size", "usdt2500", 2500), ("size", "€2500", None),
+    ("stop", "usd2", None), ("leverage", "usd3", None),
+])
+def test_a_minus_is_dropped_by_the_stop_reader_only_and_usd_prefixes_a_size(
+    field: str, text: str, want: float | None
+) -> None:
+    assert parse_value(field, text) == want  # type: ignore[arg-type]

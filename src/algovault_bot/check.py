@@ -173,21 +173,31 @@ _FILLER: Final = frozenset({
 _NUM: Final = r"\d[\d,]*(?:\.\d+)?"
 # ── THE GRAMMAR (TG-CHECK-W1-R2, CH-G) — closed: every token is exactly one of these ────────────
 # G1 TOKENS: whitespace words; `stop loss` / `take profit` join into one token; a VALUE-SHAPED or
-#    marked token is never split on its comma (`_tokens`).
-# G2 VALUE-SHAPED: digits with `,`/`.`, an optional `$`, then an optional `k`, `x`, `%` or usd
-#    suffix (`k` may precede the usd suffix: `2.5kusd`), or an `x` prefix. Tickers (`1INCH`,
-#    `1000PEPE`, `SLP`, `XRP`) are not. Shaped counts whether or not a reader accepts the value.
+#    marked token is never split on its comma. A unit typed as its own word joins its number only
+#    when every unit on the joined token belongs to ONE reader (`2500 usd`, `3 x`, `$ 2500`; never
+#    `$1000 x`). A spaced `x` between two numbers joins the one that reads as a valid leverage —
+#    the right one if both do — and the other keeps its own reading (`$1000 x 10` → $1,000, 10x).
+# G2 VALUE-SHAPED: an optional `-`, an optional `$` or usd prefix, digits with `,`/`.`, then an
+#    optional `k`, `x`, `%` or usd suffix (`k` may precede the usd suffix), or an `x` prefix.
+#    Tickers (`1INCH`, `1000PEPE`, `SLP`, `XRP`) are not. Shaped counts whether or not a reader
+#    accepts the value.
 # G3 MARKERS: stop — sl, stop, stop loss, stop-loss, stoploss; target — tp, target, take profit,
-#    take-profit. Any case, an optional `:`/`=`. A marker takes its attached value, else the next
-#    token if VALUE-SHAPED (a lone `:`/`=` between them is skipped), else nothing.
+#    take-profit. Any case, an optional `:`/`=`. A marker takes, in this order: (1) its attached
+#    value; (2) the first VALUE-SHAPED token after it (a `:`/`=`-led one included), passing over
+#    any other word and stopping at the next marker; (3) when nothing after it, the nearest
+#    VALUE-SHAPED token before it that no other marker took. (Ruling 2026-12-20T18:38.)
 # G4 A marker ALWAYS consumes its value: a stop → parse_value("stop", v) (None → no stop); a target
 #    → dropped. A marked value never reaches the size or the leverage.
 # G5 An unmarked VALUE-SHAPED token: an `x` form → parse_value("leverage"); a `%` form → ignored;
-#    anything else → parse_value("size"). The three readers are the only value parsers.
+#    anything else → parse_value("size"). The three readers are the only value parsers, and each
+#    accepts only its own units (`READER_UNITS`).
 # G6 Coin and side as before; a marker or a VALUE-SHAPED token is never a coin candidate.
-_VALUE_BODY: Final = rf"(?:\$?{_NUM}(?:x|%|k?(?:\$|usd|usdt|usdc)?)|x{_NUM})"
+_CUR_PREFIX: Final = r"(?:\$|usdt|usdc|usd)"
+_VALUE_BODY: Final = (
+    rf"(?:-?(?:{_CUR_PREFIX}?{_NUM}(?:x|%|k?(?:\$|usd|usdt|usdc)?)|x{_NUM}))"
+)
 _VALUE_SHAPED: Final = re.compile(rf"^{_VALUE_BODY}$")
-_LEVERAGE_SHAPED: Final = re.compile(rf"^(?:\$?{_NUM}x|x{_NUM})$")
+_LEVERAGE_SHAPED: Final = re.compile(rf"^-?(?:{_CUR_PREFIX}?{_NUM}x|x{_NUM})$")
 _STOP_MARKERS: Final = ("stop-loss", "stoploss", "stop", "sl")
 _TARGET_MARKERS: Final = ("take-profit", "target", "tp")
 #: The two-word markers, joined by `_tokens` into their hyphenated form (`stop loss2` → `stop-loss2`).
@@ -196,8 +206,8 @@ _SEP: Final = r"[:=]"
 _MARKER_TOKEN: Final = re.compile(
     rf"^(?P<m>{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS))}){_SEP}?(?P<v>{_VALUE_BODY})?$"
 )
-#: The token after a bare marker that is its value: VALUE-SHAPED, optionally led by `:`/`=`.
-_NEXT_VALUE: Final = re.compile(rf"^{_SEP}?(?P<v>{_VALUE_BODY})$")
+#: A value led by `:`/`=` (`sl :2`): a marker may take it; unclaimed, it is ignored.
+_SEP_LED: Final = re.compile(rf"^{_SEP}(?P<v>{_VALUE_BODY})$")
 #: A token `_tokens` never splits on its comma: a value, or a value attached to a marker or to the
 #: second word of a two-word marker (`sl1,5%`, `loss2,5`), or led by `:`/`=`.
 _WHOLE_TOKEN: Final = re.compile(
@@ -288,21 +298,35 @@ _UNIT_PREFIXES: Final = frozenset({"x", "$"})
 
 def _tokens(words: list[str]) -> list[str]:
     """G1: whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`).
-    A unit typed as its own word joins its number (`2500 usd` → `2500usd`, `x 3` → `x3`,
-    `sl3 x` → `sl3x`), and `stop loss` / `take profit` join into one marker (`stop loss2` →
+    A unit typed as its own word joins its number when the result is one reader's (`2500 usd` →
+    `2500usd`, `x 3` → `x3`, `sl3 x` → `sl3x`; `$1000 x` stays apart), a spaced `x` between two
+    numbers joins the one that reads as a leverage (`1000 x 10` → `1000`, `x10`), and `stop loss` / `take profit` join into one marker (`stop loss2` →
     `stop-loss2`) — so the line and `parse_value` always see the same tokens."""
     out: list[str] = []
     for word in " ".join(words).split():
         out.extend([word] if _WHOLE_TOKEN.fullmatch(word.lower()) else
                    [p for p in word.split(",") if p])
     merged: list[str] = []
-    for token in out:
+    i = 0
+    while i < len(out):
+        token = out[i]
+        i += 1
+        if (token.lower() == "x" and merged and i < len(out)
+                and _is_number(merged[-1]) and _is_number(out[i])):
+            # a spaced x between two numbers: the one that reads as a leverage, the right first
+            if _read_token("leverage", "x" + out[i]) is not None:
+                merged.append("x" + out[i])
+                i += 1
+                continue
+            if _read_token("leverage", merged[-1] + "x") is not None:
+                merged[-1] += "x"
+                continue
         if merged:
             prev = merged[-1]
-            if (token.lower() in _UNIT_WORDS or prev.lower() in _UNIT_PREFIXES) and (
-                _WHOLE_TOKEN.fullmatch((prev + token).lower())
-            ):
-                merged[-1] = prev + token
+            joined = prev + token
+            if ((token.lower() in _UNIT_WORDS or prev.lower() in _UNIT_PREFIXES)
+                    and _WHOLE_TOKEN.fullmatch(joined.lower()) and _one_reader(joined)):
+                merged[-1] = joined
                 continue
             second = _TWO_WORD_MARKERS.get(prev.lower())
             if second is not None and token.lower().startswith(second) and _MARKER_TOKEN.fullmatch(
@@ -338,6 +362,42 @@ def _pick_coin(candidates: list[str], known: Collection[str]) -> str | None:
     return candidates[0]
 
 
+def _claim_marked_values(lows: list[str]) -> tuple[set[int], list[tuple[str, str]]]:
+    """G3: each marker's value, in two phases — attached or the first VALUE-SHAPED token after it
+    (passing over other words, stopping at the next marker); then, for a marker that found
+    nothing, the nearest unclaimed VALUE-SHAPED token before it. Returns every token index a
+    marker owns (the markers' own included) and, in line order, each (marker, value) pair."""
+    markers = [(i, m) for i, low in enumerate(lows) if (m := _MARKER_TOKEN.fullmatch(low))]
+    owned = {i for i, _ in markers}
+    values: dict[int, str] = {}
+    for i, low in enumerate(lows):
+        if i in owned:
+            continue
+        if _VALUE_SHAPED.fullmatch(low):
+            values[i] = low
+        elif led := _SEP_LED.fullmatch(low):
+            values[i] = led.group("v")
+    found: dict[int, str] = {}
+    waiting: list[int] = []
+    for pos, (i, m) in enumerate(markers):
+        if m.group("v"):
+            found[i] = m.group("v")
+            continue
+        end = markers[pos + 1][0] if pos + 1 < len(markers) else len(lows)
+        j = next((j for j in range(i + 1, end) if j in values and j not in owned), None)
+        if j is None:
+            waiting.append(i)
+            continue
+        found[i] = values[j]
+        owned.add(j)
+    for i in waiting:
+        j = next((j for j in range(i - 1, -1, -1) if j in values and j not in owned), None)
+        if j is not None:
+            found[i] = values[j]
+            owned.add(j)
+    return owned, [(m.group("m"), found[i]) for i, m in markers if i in found]
+
+
 def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
     """`/check`'s words → a draft, forgivingly (copy v3, "Typing is forgiving").
 
@@ -350,26 +410,20 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
     line shows what was checked.
     """
     tokens = _tokens(words)
+    lows = [t.lower() for t in tokens]
     exact_side = next((s for t in tokens if (s := _side_of(t, typos=False))), None)
+    taken, marked = _claim_marked_values(lows)
+    stop: float | None = None
+    for name, value in marked:  # G4
+        if name in _STOP_MARKERS and stop is None:
+            stop = parse_value("stop", value)
     candidates: list[str] = []
     side: Side | None = exact_side
     size: float | None = None
     leverage: float | None = None
-    stop: float | None = None
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        low = token.lower()
-        i += 1
-        if marker := _MARKER_TOKEN.fullmatch(low):  # G3/G4
-            value = marker.group("v")
-            if value is None and i < len(tokens) and tokens[i] in (":", "="):
-                i += 1
-            if value is None and i < len(tokens) and (nxt := _NEXT_VALUE.fullmatch(tokens[i].lower())):
-                value = nxt.group("v")
-                i += 1
-            if value is not None and marker.group("m") in _STOP_MARKERS and stop is None:
-                stop = parse_value("stop", value)
+    for i, token in enumerate(tokens):
+        low = lows[i]
+        if i in taken:
             continue
         if _side_of(token, typos=False):
             continue
@@ -395,50 +449,54 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
     )
 
 
-#: A number and the units typed on it: a `$` prefix, an `x` prefix or suffix, `k`, `%`, and a usd
-#: (or `$`) suffix. Any mix is matched, so a token carrying a foreign unit is SEEN and refused.
+#: A number and the units typed on it: a `-`, a `$` or usd prefix, an `x` prefix or suffix, `k`,
+#: `%`, and a usd (or `$`) suffix. Any mix is matched, so a foreign unit is SEEN and refused.
 _UNIT_TOKEN: Final = re.compile(
-    rf"^(?P<dollar>\$)?(?P<xpre>x)?(?P<n>{_NUM})(?P<k>k)?(?P<x>x)?(?P<pct>%)?"
+    rf"^(?P<minus>-)?(?P<dollar>{_CUR_PREFIX})?(?P<xpre>x)?(?P<n>{_NUM})(?P<k>k)?(?P<x>x)?(?P<pct>%)?"
     rf"(?P<cur>\$|usd|usdt|usdc)?$"
 )
-#: The units each reader takes (TG-CHECK-W1-R2 ruling 2026-12-20T18:23): a value carrying any
-#: other is None for that reader — `2.5k` after `sl` is a $2,500 price level, never a 2.5% stop.
+#: The units each reader takes (TG-CHECK-W1-R2 rulings 2026-12-20T18:23 and 18:38): a value carrying
+#: any other is None for that reader — `2.5k` after `sl` is a $2,500 price level, never a 2.5% stop.
+#: The stop reader drops a minus (`-1.5%` → 1.5); a minus is foreign to the size and the leverage.
 READER_UNITS: Final[dict[Field, frozenset[str]]] = {
     "size": frozenset({"$", "k", "usd"}),
     "leverage": frozenset({"x"}),
-    "stop": frozenset({"%"}),
+    "stop": frozenset({"%", "-"}),
 }
 _EDGE_PUNCT: Final = "\"'()[]{}!?;:"
 
 
-def _first_value(text: str) -> tuple[str, frozenset[str]] | None:
-    """The first number in `text` and every unit typed on it (`_tokens` has already joined a unit
-    typed as its own word). Stray words and the stop prompt's own marker words (`stop 1.5`,
-    `sl 1.5`, `sl1.5`) are passed over."""
-    words = [w for w in (w.strip(_EDGE_PUNCT).rstrip(".") for w in text.split()) if w]
-    for token in _tokens(words):
-        low = token.lower()
-        if (marker := _MARKER_TOKEN.fullmatch(low)) is not None and marker.group("v"):
-            low = marker.group("v")
-        m = _UNIT_TOKEN.fullmatch(low)
-        if m is None:
-            continue
-        units = {unit for unit, group in (("$", "dollar"), ("x", "xpre"), ("k", "k"), ("x", "x"),
-                                          ("%", "pct")) if m.group(group)}
-        if m.group("cur"):
-            units.add("$" if m.group("cur") == "$" else "usd")
-        return m.group("n"), frozenset(units)
-    return None
+def _units_of(low: str) -> tuple[str, frozenset[str]] | None:
+    """One token's number and the units typed on it (a marker's attached value, or a `:`/`=`-led
+    value, counts), or None."""
+    if (marker := _MARKER_TOKEN.fullmatch(low)) is not None and marker.group("v"):
+        low = marker.group("v")
+    elif led := _SEP_LED.fullmatch(low):
+        low = led.group("v")
+    m = _UNIT_TOKEN.fullmatch(low)
+    if m is None:
+        return None
+    units = {unit for unit, group in (("-", "minus"), ("x", "xpre"), ("k", "k"), ("x", "x"),
+                                      ("%", "pct")) if m.group(group)}
+    for group in ("dollar", "cur"):
+        if m.group(group):
+            units.add("$" if m.group(group) == "$" else "usd")
+    return m.group("n"), frozenset(units)
 
 
-def parse_value(field: Field, text: str) -> float | None:
-    """The value typed after an `Others` prompt, forgivingly (copy v3), or None to ask again.
+def _is_number(token: str) -> bool:
+    return _UNIT_TOKEN.fullmatch(token.lower()) is not None
 
-    size: `2500` `2,500` `$2,500` `2.5k` `2500 usd` · leverage: `3` `3x` `3X` `x3` `3 x` ·
-    stop: `1.5` `1.5%` `1,5` `stop 1.5` `sl 1.5`. Case and stray words are ignored; the first
-    number is the value. A value in another reader's unit (`READER_UNITS`) or outside what the
-    tool accepts is None. The line's grammar reads every value through this same function."""
-    got = _first_value(text)
+
+def _one_reader(token: str) -> bool:
+    """Every unit on `token` belongs to one reader (G1's join rule)."""
+    got = _units_of(token.lower())
+    return got is not None and any(got[1] <= units for units in READER_UNITS.values())
+
+
+def _read_token(field: Field, token: str) -> float | None:
+    """`field`'s reading of ONE token: None on a foreign unit or a value the tool refuses."""
+    got = _units_of(token.lower())
     if got is None:
         return None
     number, units = got
@@ -448,6 +506,18 @@ def parse_value(field: Field, text: str) -> float | None:
     if value is not None and "k" in units:
         value *= 1000
     return _in_range(field, value)
+
+
+def parse_value(field: Field, text: str) -> float | None:
+    """The value typed after an `Others` prompt, forgivingly (copy v3), or None to ask again.
+
+    size: `2500` `2,500` `$2,500` `2.5k` `2500 usd` · leverage: `3` `3x` `3X` `x3` `3 x` ·
+    stop: `1.5` `1.5%` `1,5` `stop 1.5` `sl 1.5`. Case and stray words are ignored; the first
+    number is the value. A value in another reader's unit (`READER_UNITS`) or outside what the
+    tool accepts is None. The line's grammar reads every value through this same function."""
+    words = [w for w in (w.strip(_EDGE_PUNCT).rstrip(".") for w in text.split()) if w]
+    first = next((t for t in _tokens(words) if _units_of(t.lower()) is not None), None)
+    return None if first is None else _read_token(field, first)
 
 
 # ── the callback data ────────────────────────────────────────────────────────────────────────
