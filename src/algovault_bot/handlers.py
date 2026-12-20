@@ -22,6 +22,7 @@ from telegram.ext import (
     Application,
     ApplicationHandlerStop,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
 )
@@ -29,8 +30,8 @@ from telegram.ext import (
 from datetime import datetime, timezone
 
 from . import (
-    adoption, asset_universe, batch, keyboards, messages, referral, referral_client, remove_picker,
-    signin, signin_token, wizard,
+    adoption, asset_universe, batch, chat_member, keyboards, messages, referral, referral_client,
+    remove_picker, signin, signin_token, wizard,
 )
 from .messages import STARS_INTEREST_TOAST
 from .admin import handle_stats as admin_handle_stats
@@ -2235,6 +2236,12 @@ def register_handlers(app: Application, db: Database) -> None:
                 disable_web_page_preview=True,
             )
 
+    # TG-BLOCK-MOMENTS-W1 — the moment Telegram reports a block or an unblock (private chats only),
+    # recorded with its context in `chat_member_events`. Its own group, so nothing can shadow it.
+    app.add_handler(
+        ChatMemberHandler(chat_member.make_callback(db), ChatMemberHandler.MY_CHAT_MEMBER),
+        group=chat_member.HANDLER_GROUP,
+    )
     app.add_handler(CommandHandler("start", _start))
     app.add_handler(CommandHandler("help", _help))
     # TG-SIGNIN-W1 R1.2 — /signin, the 🔑 Sign In button and a pasted key. The pasted-key handler

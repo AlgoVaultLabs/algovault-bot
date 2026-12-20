@@ -499,6 +499,48 @@ LEAD_INTERVAL_MIGRATIONS = (
     "ALTER TABLE free_tier_ladder ADD COLUMN lead_interval TEXT",
 )
 
+# TG-BLOCK-MOMENTS-W1 CH1 — THE MOMENT TELEGRAM REPORTS A BLOCK OR AN UNBLOCK.
+#
+# The block stamp on `subscribers` (written by `mark_subscriber_blocked`) is DETECTION time: a later
+# send's `Forbidden` stamps it, and every later `Forbidden` stamps it again, so no read can tie a
+# block to what came before it. Telegram
+# reports the moment itself — in a private chat the bot receives `my_chat_member` only on a block
+# (`kicked`) or an unblock (`kicked` → `member`). One row per reported event, written by
+# `chat_member.py`, whose `block_context()` is the ONE derivation of every context column.
+#
+# A NEW table, never a column on `subscribers` and never a second writer of the detection stamp:
+# the two series answer different questions and are never summed or compared in one figure.
+#   `update_id` UNIQUE   Telegram's own identity for the update — a redelivery inserts nothing.
+#   `event_at`           the update's `date`, in this bot's `YYYY-MM-DD HH:MM:SS` UTC form, so it
+#                        orders with `alerts_fired.fired_at`. Every context column reads rows at or
+#                        before it (through julianday(): the ledgers hold two stamp forms).
+#   `last_delivery_*`    newest of `alerts_fired` (`alert:<kind>:<source>`), `notice_ledger` sent
+#                        (`notice:<kind>`) and `quota_notices_fired` (`quota_notice:<limit_kind>`).
+#                        NULL = never delivered.
+#
+# Additive and LAST; nothing existing is touched. Down (recorded, never run by a wave):
+# revert the code, then `DROP TABLE IF EXISTS chat_member_events`.
+CHAT_MEMBER_EVENTS_MIGRATIONS = (
+    "CREATE TABLE IF NOT EXISTS chat_member_events ("
+    "  id                 INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  update_id          INTEGER UNIQUE NOT NULL,"
+    "  chat_id            INTEGER NOT NULL,"
+    "  event              TEXT CHECK (event IN ('blocked', 'unblocked')),"
+    "  old_status         TEXT NOT NULL,"
+    "  new_status         TEXT NOT NULL,"
+    "  event_at           TIMESTAMP NOT NULL,"
+    "  recorded_at        TIMESTAMP DEFAULT (datetime('now')),"
+    "  last_delivery_kind TEXT,"
+    "  last_delivery_at   TIMESTAMP,"
+    "  hours_since_start  REAL,"
+    "  ever_configured    INTEGER CHECK (ever_configured IN (0, 1)),"
+    "  ever_walled        INTEGER CHECK (ever_walled IN (0, 1)),"
+    "  lifetime_delivered INTEGER NOT NULL"
+    ")",
+    "CREATE INDEX IF NOT EXISTS idx_chat_member_events_event_at"
+    " ON chat_member_events(event, event_at)",
+)
+
 class LadderWindowStamp(NamedTuple):
     """What `upsert_free_tier_ladder` stamped before it moved the mirror (GROWTH-TG-FREE-ALLOWANCE-W1).
 
@@ -994,8 +1036,11 @@ class Database:
                 # window opened with.
                 *FREE_ALLOWANCE_WINDOW_MIGRATIONS,
                 # PRICING-PREPAID-FIRST-BOT-W1 (2026-12-14): the published lead period, mirrored.
-                # Follows QUOTA_PARITY_MIGRATIONS, which creates the table. Additive, LAST.
+                # Follows QUOTA_PARITY_MIGRATIONS, which creates the table. Additive.
                 *LEAD_INTERVAL_MIGRATIONS,
+                # TG-BLOCK-MOMENTS-W1 (2026-12-20): the moment Telegram reports a block or an
+                # unblock. A new table; touches nothing above. Additive, LAST.
+                *CHAT_MEMBER_EVENTS_MIGRATIONS,
             ):
                 try:
                     cur.execute(stmt)
@@ -2233,6 +2278,45 @@ class Database:
         with self._cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM subscribers WHERE bot_blocked_at IS NOT NULL")
             return int(cur.fetchone()[0])
+
+    # ── TG-BLOCK-MOMENTS-W1: the moment Telegram reports ──────────
+
+    def record_chat_member_event(
+        self,
+        *,
+        update_id: int,
+        chat_id: int,
+        event: str,
+        old_status: str,
+        new_status: str,
+        event_at: str,
+        last_delivery_kind: str | None,
+        last_delivery_at: str | None,
+        hours_since_start: float | None,
+        ever_configured: int,
+        ever_walled: int,
+        lifetime_delivered: int,
+    ) -> bool:
+        """Write one `chat_member_events` row. Returns whether it landed.
+
+        This helper WRITES and never derives: every value comes from `chat_member.block_context`.
+        `ON CONFLICT(update_id) DO NOTHING` — scoped to the one identity, never a blanket
+        `OR IGNORE` that would also swallow a CHECK violation — so a redelivered update inserts
+        nothing and the first record of an update stays the true one."""
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO chat_member_events (update_id, chat_id, event, old_status, new_status,"
+                " event_at, last_delivery_kind, last_delivery_at, hours_since_start,"
+                " ever_configured, ever_walled, lifetime_delivered)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(update_id) DO NOTHING",
+                (
+                    update_id, chat_id, event, old_status, new_status, event_at,
+                    last_delivery_kind, last_delivery_at, hours_since_start,
+                    ever_configured, ever_walled, lifetime_delivered,
+                ),
+            )
+            return cur.rowcount == 1
 
     # ── BOT-DIGEST-LAST24H-W1: per-alert log for rolling-24h digest ──
 
