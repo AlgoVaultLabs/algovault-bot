@@ -479,28 +479,37 @@ def render_answer(req: CheckRequest, res: CheckResult) -> str:
     return "\n".join(lines)
 
 
+#: The default rule whose unchecked sentence names an API field (copy §8 rewords it).
+_LIQ_RULE: Final = "noLiqBeforeStop"
+
+
 def render_numbers(req: CheckRequest, res: CheckResult) -> str:
-    """`📋 All the numbers` (copy v3 §8): each rule as ✓ ✗ ·, each venue's cost, break-even
-    accuracy and the expected move — every sentence and venue name the tool's own."""
-    groups: list[list[str]] = [
-        [messages.check_rule_line(str(r.get("result")), d) for r in res.rules if (d := _text(r.get("detail")))],
-        [
-            messages.check_venue_cost(ex, usd, bps)
-            for v in res.venues
-            if (ex := _text(v.get("exchange")))
-            and (usd := _num(v.get("est_cost_usd"))) is not None
-            and (bps := _num(v.get("est_cost_bps"))) is not None
-        ],
+    """`📋 All the numbers` (copy v3 §8, v1's text): the answer stays, the detail goes beneath it.
+
+    One line per rule — ✓, ✗ or · and the tool's sentence, the unchecked ones last — except the
+    unchecked liquidation rule, which the bot words itself. Then ONE venue line, cheapest first,
+    and the break-even line. Venue names are v1's (`messages.check_venue_name`)."""
+    rules = sorted(res.rules, key=lambda r: r.get("result") == "not_evaluated")
+    lines = [
+        messages.CHECK_LIQ_UNCHECKED
+        if r.get("id") == _LIQ_RULE and r.get("result") == "not_evaluated"
+        else messages.check_rule_line(str(r.get("result")), d)
+        for r in rules
+        if (d := _text(r.get("detail")))
     ]
-    tail: list[str] = []
-    if (accuracy := _num(res.calc.get("accuracy_needed_pct"))) is not None:
-        tail.append(messages.check_break_even(accuracy))
+    costs = sorted(
+        ((ex, usd) for v in res.venues
+         if (ex := _text(v.get("exchange"))) and (usd := _num(v.get("est_cost_usd"))) is not None),
+        key=lambda c: c[1],
+    )
+    if costs and res.hold_hours is not None:
+        lines.append(messages.check_venue_costs(costs, res.hold_hours))
+    accuracy = _num(res.calc.get("accuracy_needed_pct"))
     move = _num(res.calc.get("expected_move_pct"))
-    if move is not None and res.hold_hours is not None:
-        tail.append(messages.check_expected_move(res.hold_hours, move))
-    groups.append(tail)
-    body = "\n\n".join("\n".join(g) for g in groups if g)
-    return _headline(req, res) + ("\n\n" + body if body else "")
+    if accuracy is not None and move is not None and res.hold_hours is not None:
+        lines.append(messages.check_break_even_detail(accuracy, res.hold_hours, move))
+    answer = render_answer(req, res)
+    return answer + "\n\n" + "\n".join(lines) if lines else answer
 
 
 def _button(label: str, data: str) -> InlineKeyboardButton:
@@ -693,6 +702,12 @@ class _Bounded(Generic[_K, _V]):
         while len(self._data) > self._cap:
             self._data.popitem(last=False)
 
+    def pop(self, key: _K) -> _V | None:
+        return self._data.pop(key, None)
+
+    def keys(self) -> list[_K]:
+        return list(self._data)
+
     def clear(self) -> None:
         self._data.clear()
 
@@ -707,7 +722,16 @@ class _Pending:
 
 
 _ANSWERS: _Bounded[tuple[int, int], tuple[CheckRequest, CheckResult]] = _Bounded()
+#: (chat, prompt message) → the prompt. A Telegram reply to a prompt finds it here.
 _PENDING: _Bounded[tuple[int, int], _Pending] = _Bounded()
+#: chat → its latest prompt still waiting. The chat's next non-command text answers it, reply or
+#: not (copy §7: "sent so the user's next message answers it"; ruling 2026-12-20T17:32 #1).
+_LATEST: _Bounded[int, int] = _Bounded()
+#: (chat, answer message) while its check runs: a second tap on it starts nothing (ruling #2).
+_RUNNING: set[tuple[int, int]] = set()
+#: The handler group that forgets a chat's waiting prompt on a command or another flow's button.
+#: It runs before every other group and never stops an update.
+FORGET_GROUP: Final = -2
 
 #: Mr.1's three prompts → the value each asks for.
 PROMPT_FIELD: Final[dict[str, Field]] = {
@@ -719,9 +743,66 @@ FIELD_PROMPT: Final[dict[Field, str]] = {v: k for k, v in PROMPT_FIELD.items()}
 
 
 def reset_state() -> None:
-    """Tests: forget every cached answer and pending prompt."""
+    """Tests, and what a restart does: forget every cached answer and waiting prompt."""
     _ANSWERS.clear()
     _PENDING.clear()
+    _LATEST.clear()
+    _RUNNING.clear()
+
+
+def _wait_for(chat_id: int, prompt_id: int, pending: _Pending) -> None:
+    _PENDING.put((chat_id, prompt_id), pending)
+    _LATEST.put(chat_id, prompt_id)
+
+
+def _forget(chat_id: int, *, answer_message_id: int | None = None) -> None:
+    """Forget this chat's waiting prompts — all of them, or only those of one answer."""
+    for key in _PENDING.keys():
+        pending = _PENDING.get(key)
+        if key[0] == chat_id and pending is not None and (
+            answer_message_id is None or pending.answer_message_id == answer_message_id
+        ):
+            _PENDING.pop(key)
+    latest = _LATEST.get(chat_id)
+    if latest is not None and _PENDING.get((chat_id, latest)) is None:
+        _LATEST.pop(chat_id)
+
+
+def _is_prompt(message: Any) -> bool:
+    author = getattr(message, "from_user", None)
+    return bool(
+        message is not None and getattr(author, "is_bot", False)
+        and (getattr(message, "text", None) or "") in PROMPT_FIELD
+    )
+
+
+def takes_text(message: Any) -> bool:
+    """Whether `/check` answers this private-chat text: it replies to one of the three prompts, or
+    the chat has a prompt waiting. A command never is (it clears the prompt instead)."""
+    text = getattr(message, "text", None) or ""
+    chat = getattr(message, "chat", None)
+    if not text or text.startswith("/") or not is_private(chat):
+        return False
+    if _is_prompt(getattr(message, "reply_to_message", None)):
+        return True
+    return _LATEST.get(getattr(chat, "id", 0)) is not None
+
+
+def forget_on_update(update: Any) -> None:
+    """FORGET_GROUP's callback: a command, or a tap on another flow's button, clears the chat's
+    waiting prompt — so a wizard's typed ticker is never read as a size."""
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None)
+    if not isinstance(chat_id, int):
+        return
+    query = getattr(update, "callback_query", None)
+    if query is not None:
+        if not (getattr(query, "data", None) or "").startswith("chk:"):
+            _forget(chat_id)
+        return
+    message = getattr(update, "message", None)
+    if (getattr(message, "text", None) or "").startswith("/"):
+        _forget(chat_id)
 
 
 def _message_id(target: Any) -> int | None:
@@ -848,16 +929,31 @@ async def _run(
     wall_to: Any,
     view: Literal["answer", "numbers"] = "answer",
 ) -> bool:
-    """The wall first (no row), then "⏳ Checking…", then the answer (one row, once delivered)."""
-    wall = handle_check(db, chat_id)
-    if wall is not None:
-        await send_reply(wall_to, wall)
-        return False
-    copy = _copy_for(db, chat_id)
-    shown = await _begin(screen, fallback, copy.checking(req))
-    if shown is None:
-        return False
-    return await run_check(db, chat_id, req, shown, copy, fallback=fallback, view=view)
+    """The wall first (no row), then "⏳ Checking…", then the answer (one row, once delivered).
+
+    An answer whose check is running takes no second one: the key is taken before the first await,
+    so a second tap — however quick — finds it and starts nothing (no call, no alert)."""
+    mid = _message_id(screen) if screen is not None else None
+    key = (chat_id, mid) if mid is not None else None
+    if key is not None:
+        if key in _RUNNING:
+            log.info(json.dumps({"event": "check_tap_while_running", "chat_id": chat_id}))
+            return False
+        _RUNNING.add(key)
+        _forget(chat_id, answer_message_id=mid)
+    try:
+        wall = handle_check(db, chat_id)
+        if wall is not None:
+            await send_reply(wall_to, wall)
+            return False
+        copy = _copy_for(db, chat_id)
+        shown = await _begin(screen, fallback, copy.checking(req))
+        if shown is None:
+            return False
+        return await run_check(db, chat_id, req, shown, copy, fallback=fallback, view=view)
+    finally:
+        if key is not None:
+            _RUNNING.discard(key)
 
 
 async def _advance(
@@ -922,7 +1018,7 @@ async def on_callback(db: Database, chat_id: int, query: Any) -> None:
         field = _OTHERS_FIELD[act]
         prompt = await msg.reply_text(FIELD_PROMPT[field], reply_markup=ForceReply())
         if isinstance(pid := getattr(prompt, "message_id", None), int):
-            _PENDING.put((chat_id, pid), _Pending(field, mid, req))
+            _wait_for(chat_id, pid, _Pending(field, mid, req))
         return
     cached = _ANSWERS.get((chat_id, mid))
     if cached is not None and cached[0] == req:
@@ -935,27 +1031,38 @@ async def on_callback(db: Database, chat_id: int, query: Any) -> None:
     await _run(db, chat_id, req, screen=query, fallback=msg, wall_to=query, view="numbers")
 
 
-async def on_reply(db: Database, chat_id: int, bot: Any, message: Any) -> None:
-    """The user's reply to an `Others` prompt: re-check that answer in place with the value, or
-    ask again in the same words when the value cannot be read or the tool would refuse it."""
-    target = message.reply_to_message
-    field = PROMPT_FIELD.get(getattr(target, "text", None) or "")
-    if target is None or field is None:
-        return
-    pending = _PENDING.get((chat_id, target.message_id))
-    if pending is None:
-        await message.reply_text(messages.CHECK_FAILED, disable_web_page_preview=True)
-        return
-    value = parse_value(field, message.text or "")
+async def on_text(db: Database, chat_id: int, bot: Any, message: Any) -> None:
+    """The answer to an `Others` prompt: a reply to it, or the chat's next text while it waits.
+
+    Re-checks that answer in place with the value; asks again in the same words when the value
+    cannot be read or the tool would refuse it. A reply to a prompt the bot no longer knows (a
+    restart) gets the failure reply, so it never ends in silence."""
+    target = getattr(message, "reply_to_message", None)
+    key: tuple[int, int] | None
+    if _is_prompt(target) and isinstance(tid := getattr(target, "message_id", None), int):
+        key = (chat_id, tid)
+        pending = _PENDING.get(key)
+        if pending is None:
+            await message.reply_text(messages.CHECK_FAILED, disable_web_page_preview=True)
+            return
+    else:
+        latest = _LATEST.get(chat_id)
+        key = (chat_id, latest) if latest is not None else None
+        pending = _PENDING.get(key) if key is not None else None
+        if pending is None:
+            return
+    field = pending.field
+    value = parse_value(field, getattr(message, "text", None) or "")
     if value is None:
         prompt = await message.reply_text(FIELD_PROMPT[field], reply_markup=ForceReply())
+        if key is not None:
+            _PENDING.pop(key)
         if isinstance(pid := getattr(prompt, "message_id", None), int):
-            _PENDING.put((chat_id, pid), pending)
+            _wait_for(chat_id, pid, pending)
         return
     current = _ANSWERS.get((chat_id, pending.answer_message_id))
     base = current[0] if current is not None else pending.request
-    draft = _with(base.draft(), field, value)
-    req = draft.request()
+    req = _with(base.draft(), field, value).request()
     if req is None:
         return
     screen = _MessageRef(bot, chat_id, pending.answer_message_id)
@@ -963,21 +1070,13 @@ async def on_reply(db: Database, chat_id: int, bot: Any, message: Any) -> None:
 
 
 class _PromptReplyFilter(filters.MessageFilter):
-    """A message that replies to one of the bot's three `Others` prompts."""
+    """`takes_text` as a filter: a reply to a prompt, or any text while the chat's prompt waits."""
 
     def filter(self, message: Message) -> bool:
-        target = message.reply_to_message
-        author = getattr(target, "from_user", None)
-        return bool(
-            message.text
-            and target is not None
-            and author is not None
-            and author.is_bot
-            and (target.text or "") in PROMPT_FIELD
-        )
+        return takes_text(message)
 
 
-#: The handler's filter: a private-chat text reply to an `Others` prompt.
+#: The handler's filter: a private-chat text that answers an `Others` prompt.
 PROMPT_REPLY: Final = (
     filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _PromptReplyFilter()
 )

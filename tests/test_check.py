@@ -573,6 +573,9 @@ COPY_V3 = {
     "failed": "⌛ I couldn't finish that check. Try again in a minute.",
     "group": "🔒 I answer /check in a private chat with me.",
     "group_button": "Open private chat",
+    "liq_unchecked": "· Liquidation before your stop: add leverage and a stop to check it.",
+    "venue_line": "OKX $1.03 · Binance $1.07 · Bybit $1.16 · Bitget $1.26 (fees + funding over 8h)",
+    "break_even_line": "Break-even accuracy 55.0% · expected move over 8h 1.00%",
 }
 
 #: The copy's own example, as the tool would answer it: the answer must render the copy's block.
@@ -664,24 +667,83 @@ def test_caution_and_wait_open_with_their_words_and_list_each_failed_rule_with_a
     assert "Cheapest" not in text  # no venue the tool did not return
 
 
-def test_all_the_numbers_lists_each_rule_each_venue_break_even_and_the_expected_move() -> None:
+#: Copy §8's own sample (v1, restored verbatim), as the tool would answer it.
+COPY_V1_DETAIL_ANSWER: dict[str, Any] = {
+    **LIVE_ANSWER,
+    "rules": [
+        {"id": "noLiqBeforeStop", "source": "default", "limit": True, "value": None,
+         "result": "not_evaluated", "detail": "Send leverage and stopPct to check this rule."},
+        {"id": "maxFundingBps", "source": "default", "limit": 10, "value": 0.3176, "result": "pass",
+         "detail": "Funding over the hold 0.3176 bps is below the limit of 10 bps."},
+        {"id": "maxSizePctOf24hVolume", "source": "default", "limit": 0.1, "value": 0,
+         "result": "pass",
+         "detail": "The order is 0% of 24h volume, within the limit of 0.1% ($4,076,936 on OKX)."},
+        {"id": "regimeCheck", "source": "default", "limit": True, "value": "RANGING",
+         "result": "pass", "detail": "The 4h regime is RANGING at confidence 30."},
+    ],
+    "venues": [  # the tool's order; the line sorts cheapest first
+        {"exchange": "BINANCE", "est_cost_bps": 10.7, "est_cost_usd": 1.07},
+        {"exchange": "BYBIT", "est_cost_bps": 11.6, "est_cost_usd": 1.16},
+        {"exchange": "OKX", "est_cost_bps": 10.3, "est_cost_usd": 1.03},
+        {"exchange": "BITGET", "est_cost_bps": 12.6, "est_cost_usd": 1.26},
+    ],
+    "calc": {"accuracy_needed_pct": 55.0, "expected_move_pct": 1.0},
+}
+COPY_V1_DETAIL = (
+    "✓ Funding over the hold 0.3176 bps is below the limit of 10 bps.\n"
+    "✓ The order is 0% of 24h volume, within the limit of 0.1% ($4,076,936 on OKX).\n"
+    "✓ The 4h regime is RANGING at confidence 30.\n"
+    "· Liquidation before your stop: add leverage and a stop to check it.\n"
+    "OKX $1.03 · Binance $1.07 · Bybit $1.16 · Bitget $1.26 (fees + funding over 8h)\n"
+    "Break-even accuracy 55.0% · expected move over 8h 1.00%"
+)
+
+
+def test_all_the_numbers_is_copy_section_8_byte_for_byte_beneath_the_answer() -> None:
+    res = check.read_answer(COPY_V1_DETAIL_ANSWER)
+    assert isinstance(res, CheckResult)
+    req = CheckRequest("BTC", "long")
+    assert check.render_numbers(req, res) == check.render_answer(req, res) + "\n\n" + COPY_V1_DETAIL
+
+
+def test_all_the_numbers_from_a_live_reply() -> None:
     res = check.read_answer(LIVE_ANSWER)
     assert isinstance(res, CheckResult)
-    assert check.render_numbers(CheckRequest("BTC", "long"), res) == (
-        "✅ GO — BTC long, $1,000 order, 8h hold\n"
-        "\n"
-        "· Send leverage and stopPct to check this rule.\n"
+    req = CheckRequest("BTC", "long")
+    assert check.render_numbers(req, res) == check.render_answer(req, res) + "\n\n" + (
         "✓ Funding over the hold 0.1587 bps is below the limit of 10 bps.\n"
         "✓ The order is 0% of 24h volume, within the limit of 0.1% ($3,651,731 on OKX).\n"
         "✓ The 4h regime is RANGING at confidence 30.\n"
-        "\n"
-        "💸 BINANCE: $1.09 in fees and funding (10.9 bps)\n"
-        "💸 BYBIT: $1.20 in fees and funding (12 bps)\n"
-        "💸 OKX: $1.02 in fees and funding (10.2 bps)\n"
-        "💸 BITGET: $1.30 in fees and funding (12.9 bps)\n"
-        "\n"
-        "🎯 To break even, be right 55% of the time\n"
-        "📈 Expected move over 8h: 0.98%"
+        "· Liquidation before your stop: add leverage and a stop to check it.\n"
+        "OKX $1.02 · Binance $1.09 · Bybit $1.20 · Bitget $1.30 (fees + funding over 8h)\n"
+        "Break-even accuracy 55.1% · expected move over 8h 0.98%"
+    )
+
+
+def test_a_failed_rule_and_an_unchecked_rule_of_another_kind_keep_the_tools_words() -> None:
+    caution = {**LIVE_ANSWER, "decision": "CAUTION", "rules": [
+        {"id": "noLiqBeforeStop", "result": "fail",
+         "detail": "Isolated liquidation at 4.5817% from entry is at or inside the 5% stop."},
+        {"id": "maxRoundTripBps", "result": "not_evaluated", "detail": "No venue priced the trip."},
+    ], "venues": [{"exchange": "HL", "est_cost_bps": 9, "est_cost_usd": 9},
+                  {"exchange": "ASTER", "est_cost_bps": 8, "est_cost_usd": 8}]}
+    res = check.read_answer(caution)
+    assert isinstance(res, CheckResult)
+    detail = check.render_numbers(CheckRequest("SOL", "short"), res).split("\n\n")[-1]
+    assert detail.split("\n") == [
+        "✗ Isolated liquidation at 4.5817% from entry is at or inside the 5% stop.",
+        "· No venue priced the trip.",
+        "ASTER $8.00 · HL $9.00 (fees + funding over 8h)",  # other venues as the tool spells them
+        "Break-even accuracy 55.1% · expected move over 8h 0.98%",
+    ]
+
+
+def test_the_cheapest_line_names_the_venue_as_v1_does() -> None:
+    res = check.read_answer({**LIVE_ANSWER, "best_venue": {
+        "exchange": "BINANCE", "est_cost_bps": 10.7, "est_cost_usd": 1.07}})
+    assert isinstance(res, CheckResult)
+    assert "💸 Cheapest: Binance, $1.07 in fees and funding (10.7 bps)" in check.render_answer(
+        CheckRequest("BTC", "long"), res
     )
 
 
@@ -924,13 +986,35 @@ class _Bot:
         (h,) = [h for h, _ in self.handlers if isinstance(h, CommandHandler) and name in h.commands]
         return h
 
+    async def _before(self, upd: Any) -> None:
+        """The groups that run before group 0, as Telegram's dispatcher would (type handlers)."""
+        from telegram.ext import TypeHandler
+
+        for h, g in sorted(self.handlers, key=lambda hg: hg[1]):
+            if g < 0 and isinstance(h, TypeHandler):
+                await h.callback(upd, self._ctx([]))
+
     async def say(self, chat_id: int, line: str, *, chat_type: str = "private") -> _Msg:
         msg = self.world.said(chat_id, line, chat_type=chat_type)
         cmd, *args = line.split()
         upd = SimpleNamespace(message=msg, effective_chat=msg.chat, effective_user=msg.from_user,
                               callback_query=None)
+        await self._before(upd)
         await self._command(cmd.lstrip("/")).callback(upd, self._ctx(args))
         return msg
+
+    async def text(self, chat_id: int, text: str, *, reply_to: _Msg | None = None) -> bool:
+        """A plain message. True iff `/check`'s prompt handler took it (its filter matched)."""
+        msg = self.world.said(chat_id, text, reply_to=reply_to)
+        upd = SimpleNamespace(message=msg, effective_chat=msg.chat, effective_user=msg.from_user,
+                              callback_query=None)
+        await self._before(upd)
+        if not check.takes_text(msg):
+            return False
+        (h,) = [h for h, _ in self.handlers if isinstance(h, MessageHandler)
+                and h.filters is check.PROMPT_REPLY]
+        await h.callback(upd, self._ctx([]))
+        return True
 
     async def tap(self, msg: _Msg, label: str, *, row: int | None = None) -> None:
         rows = msg.markup.inline_keyboard if row is None else [msg.markup.inline_keyboard[row]]
@@ -939,16 +1023,11 @@ class _Bot:
                 and h.pattern is not None and h.pattern.match(data)]
         upd = SimpleNamespace(callback_query=_Q(msg, data), effective_chat=msg.chat,
                               effective_user=msg.from_user, message=None)
+        await self._before(upd)
         await h.callback(upd, self._ctx([]))
 
-    async def reply(self, prompt: _Msg, text: str) -> _Msg:
-        msg = self.world.said(prompt.chat.id, text, reply_to=prompt)
-        (h,) = [h for h, _ in self.handlers if isinstance(h, MessageHandler)
-                and h.filters is check.PROMPT_REPLY]
-        upd = SimpleNamespace(message=msg, effective_chat=msg.chat, effective_user=msg.from_user,
-                              callback_query=None)
-        await h.callback(upd, self._ctx([]))
-        return msg
+    async def reply(self, prompt: _Msg, text: str) -> None:
+        assert await self.text(prompt.chat.id, text, reply_to=prompt)
 
 
 @pytest.fixture()
@@ -1125,10 +1204,12 @@ async def test_all_the_numbers_shows_the_same_answer_without_a_second_alert(
     tool = _tool(monkeypatch)
     await bot.say(4139, "/check BTC long")
     answer = _last(bot, 4139)
+    shown = answer.text
     await bot.tap(answer, "📋 All the numbers")
     res = check.read_answer(LIVE_ANSWER)
     assert isinstance(res, CheckResult)
     assert answer.text == check.render_numbers(CheckRequest("BTC", "long"), res)
+    assert answer.text.startswith(shown + "\n\n")  # the answer stays; the detail is beneath
     assert _labels(answer.markup) == COPY_V3["buttons"]
     assert len(tool.calls) == 1 and _check_rows(tmp_db, 4139) == 1
     check.reset_state()  # after a restart the numbers need the tool again: one answer, one alert
@@ -1243,3 +1324,90 @@ def test_the_reply_handler_runs_before_the_wizards_and_after_sign_in(tmp_db: Dat
 
     assert not signin.KEY_RE.fullmatch("2500")
     assert any(g == -1 and isinstance(h, MessageHandler) for h, g in app.captured)
+
+
+# ── rulings 2026-12-20T17:32 — the next message answers a prompt; one check per answer at a time ──
+
+
+async def test_a_plain_message_that_is_not_a_reply_answers_the_pending_prompt(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4160, "/check BTC long")
+    answer = _last(bot, 4160)
+    await bot.tap(answer, "Others", row=1)
+    assert _last(bot, 4160).text == "Fill ..x"
+    assert await bot.text(4160, "7x")  # not a Telegram reply
+    assert tool.calls[-1][1] == {"coin": "BTC", "side": "long", "sizeUsd": 1000, "leverage": 7}
+    assert "7x ✓" in [b for r in _labels(answer.markup) for b in r]
+    assert _check_rows(tmp_db, 4160) == 2
+    # answered: the next plain message is nobody's prompt answer
+    assert not await bot.text(4160, "hello")
+
+
+async def test_with_no_prompt_pending_a_plain_message_is_not_taken(
+    bot: _Bot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tool(monkeypatch)
+    await bot.say(4161, "/check BTC long")
+    assert not await bot.text(4161, "2500")
+
+
+async def test_a_command_clears_the_pending_prompt(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4162, "/check BTC long")
+    await bot.tap(_last(bot, 4162), "Others", row=0)
+    await bot.say(4162, "/help")
+    assert not await bot.text(4162, "2500")
+    assert len(tool.calls) == 1 and _check_rows(tmp_db, 4162) == 1
+
+
+async def test_a_new_check_of_that_answer_clears_its_pending_prompt(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4163, "/check BTC long")
+    answer = _last(bot, 4163)
+    await bot.tap(answer, "Others", row=0)
+    await bot.tap(answer, "$10,000")
+    assert not await bot.text(4163, "2500")
+    assert len(tool.calls) == 2 and tool.calls[-1][1]["sizeUsd"] == 10000
+
+
+async def test_another_flows_button_clears_the_pending_prompt(
+    bot: _Bot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tool(monkeypatch)
+    await bot.say(4164, "/check BTC long")
+    await bot.tap(_last(bot, 4164), "Others", row=2)
+    menu = bot.world.said(4164, "menu")
+    menu.markup = InlineKeyboardMarkup.de_json(
+        {"inline_keyboard": [[{"text": "Watch", "callback_data": "mnu:watch"}]]}, None
+    )
+    upd = SimpleNamespace(callback_query=_Q(menu, "mnu:watch"), effective_chat=menu.chat,
+                          effective_user=menu.from_user, message=None)
+    await bot._before(upd)
+    assert not await bot.text(4164, "BTC")  # the wizard's ticker, not a stop
+
+
+async def test_two_quick_taps_on_one_answer_give_one_call_and_one_row(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4165, "/check BTC long")
+    answer = _last(bot, 4165)
+    keyboard = answer.markup
+    tool.sleep_s = 0.2
+    # both taps land on the keyboard as it was before either check began
+    datas = [b.callback_data for b in keyboard.inline_keyboard[0][:3:2]]  # $100 and $10,000
+    (h,) = [h for h, _ in bot.handlers if isinstance(h, CallbackQueryHandler)
+            and h.pattern is not None and h.pattern.match(datas[0])]
+    taps = [SimpleNamespace(callback_query=_Q(answer, d), effective_chat=answer.chat,
+                            effective_user=answer.from_user, message=None) for d in datas]
+    await asyncio.gather(*(h.callback(t, bot._ctx([])) for t in taps))
+    assert len(tool.calls) == 2  # the first /check, then ONE re-check
+    assert _check_rows(tmp_db, 4165) == 2
+    # and the answer showed "⏳ Checking BTC long…" with no buttons while it ran
+    assert COPY_V3["checking"] in answer.edits

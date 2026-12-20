@@ -33,6 +33,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
 )
 
 from datetime import datetime, timezone
@@ -2172,10 +2173,13 @@ def register_handlers(app: Application, db: Database) -> None:
             return
         await check.on_callback(db, update.effective_chat.id, query)
 
-    async def _on_check_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    async def _on_check_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None or update.effective_chat is None:
             return
-        await check.on_reply(db, update.effective_chat.id, ctx.bot, update.message)
+        await check.on_text(db, update.effective_chat.id, ctx.bot, update.message)
+
+    async def _check_forget(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        check.forget_on_update(update)
 
     async def _funding(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
@@ -2391,13 +2395,15 @@ def register_handlers(app: Application, db: Database) -> None:
     # registers in group -1 (see `signin.build_handlers`), so it sees a key before the wizards do.
     for _handler, _group in signin.build_handlers(db, link=link_with_key):
         app.add_handler(_handler, group=_group)
-    # TG-CHECK-W1 — /check, its `chk:` buttons and the reply to an `Others` prompt. Non-blocking:
-    # a check waits up to 20 s on the tool, and no other chat waits behind it. The reply handler
-    # sits in group 0 BEFORE the wizards, so a parked wizard never reads a typed size as a ticker;
-    # its filter matches only a reply to one of the three prompts, so every other text passes by.
+    # TG-CHECK-W1 — /check, its `chk:` buttons and the answer to an `Others` prompt. Non-blocking:
+    # a check waits up to 20 s on the tool, and no other chat waits behind it. The text handler
+    # sits in group 0 BEFORE the wizards; its filter matches only a reply to one of the three
+    # prompts or a chat's text while its prompt waits, so every other text passes by. A command or
+    # another flow's button clears the waiting prompt first (`FORGET_GROUP`, ahead of every group).
+    app.add_handler(TypeHandler(Update, _check_forget), group=check.FORGET_GROUP)
     app.add_handler(CommandHandler("check", _check, block=False))
     app.add_handler(CallbackQueryHandler(_on_check_callback, pattern=check.CALLBACK_PATTERN, block=False))
-    app.add_handler(MessageHandler(check.PROMPT_REPLY, _on_check_reply, block=False))
+    app.add_handler(MessageHandler(check.PROMPT_REPLY, _on_check_text, block=False))
     # GROWTH-TG-PLAN-PICKER-W1 R4 — the plan picker as a command.
     app.add_handler(CommandHandler("upgrade", _upgrade))
     # GROWTH-TG-STARS-DEMAND-PROBE-W1 R3 — the demand probe. Its OWN handler and its own

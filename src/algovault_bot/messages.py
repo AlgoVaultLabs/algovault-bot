@@ -988,18 +988,39 @@ def check_rule_line(result: str, detail: str) -> str:
     return f"{mark} {detail}"
 
 
+#: `📋 All the numbers`: the liquidation rule the tool could not check. Its own sentence names an API
+#: field (`stopPct`), so the bot says it in its own words (copy v3 §8, v1's text).
+CHECK_LIQ_UNCHECKED: Final = "· Liquidation before your stop: add leverage and a stop to check it."
+#: Venue names as v1 writes them. Any other venue is spelled as the tool spells it.
+CHECK_VENUE_NAMES: Final[dict[str, str]] = {
+    "OKX": "OKX", "BINANCE": "Binance", "BYBIT": "Bybit", "BITGET": "Bitget",
+}
+
+
+def check_venue_name(exchange: str) -> str:
+    return CHECK_VENUE_NAMES.get(exchange, exchange)
+
+
 def check_cheapest(exchange: str, cost_usd: float, cost_bps: float) -> str:
     """`💸 Cheapest: OKX, $1.03 in fees and funding (10.3 bps)` — the tool's `best_venue`."""
     return (
-        f"💸 Cheapest: {exchange}, {check_usd_cost(cost_usd)} in fees and funding "
+        f"💸 Cheapest: {check_venue_name(exchange)}, {check_usd_cost(cost_usd)} in fees and funding "
         f"({_trim(cost_bps, 1)} bps)"
     )
 
 
-def check_venue_cost(exchange: str, cost_usd: float, cost_bps: float) -> str:
-    """`📋 All the numbers`: one venue the tool priced, in the cheapest line's words."""
+def check_venue_costs(costs: list[tuple[str, float]], hold_hours: float) -> str:
+    """`📋 All the numbers`, one line, cheapest first as given:
+    `OKX $1.03 · Binance $1.07 · Bybit $1.16 · Bitget $1.26 (fees + funding over 8h)`."""
+    venues = " · ".join(f"{check_venue_name(ex)} {check_usd_cost(usd)}" for ex, usd in costs)
+    return f"{venues} (fees + funding over {_trim(hold_hours, 2)}h)"
+
+
+def check_break_even_detail(accuracy_pct: float, hold_hours: float, move_pct: float) -> str:
+    """`📋 All the numbers`: `Break-even accuracy 55.0% · expected move over 8h 1.00%`."""
     return (
-        f"💸 {exchange}: {check_usd_cost(cost_usd)} in fees and funding ({_trim(cost_bps, 1)} bps)"
+        f"Break-even accuracy {accuracy_pct:.1f}% · expected move over "
+        f"{_trim(hold_hours, 2)}h {move_pct:.2f}%"
     )
 
 
@@ -1022,8 +1043,3 @@ def check_funding(hold_hours: float, value_bps: float, limit_bps: float) -> str:
 def check_regime(timeframe: str, label: str, confidence: float) -> str:
     """`📊 4h regime: RANGING (confidence 30)`."""
     return f"📊 {timeframe} regime: {label} (confidence {_trim(confidence, 0)})"
-
-
-def check_expected_move(hold_hours: float, move_pct: float) -> str:
-    """`📋 All the numbers`: the expected move over the hold."""
-    return f"📈 Expected move over {_trim(hold_hours, 2)}h: {_trim(move_pct, 2)}%"
