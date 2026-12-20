@@ -209,38 +209,61 @@ def test_resolve_above_the_coarsest_reads_the_coarsest() -> None:
     assert rtf.resolve_regime_tf("1d", ("15m",)) == "15m"
 
 
-# ── C5 / C6: rendered from the served set, never typed ────────────────────────────────────────
+# ── C6: rendered from the served set, never typed (C5 left with the usage wall) ───────────────
 
 
-C5_SERVED_4 = "Regime works on 15m, 1h, 4h, or 1d. Exchange optional (default Binance)."
 C6_SERVED_4 = "the market's mood, 15m/1h/4h/1d (default BTC 1h Binance)"
+REGIME_BTC_TITLE = "📊 Regime — BTC 1h on BINANCE"
 
 
-def test_c5_c6_verbatim_for_the_served_set(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+# TG-FORGIVING-W1 (ruling Q1 A): these three used a coin alone as the bad-input fixture for the C5
+# usage wall, which that wave deleted ("format walls go"). Under copy rule 4 a coin alone takes the
+# defaults, so each now asserts that after-state under its served set; every C6 /help assertion is
+# unchanged.
+def _regime_asks(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+    asked: list[tuple[str, str, str]] = []
+
+    def _fake(coin: str, tf: str, exchange: str) -> dict[str, Any]:
+        asked.append((coin, tf, exchange))
+        return {"regime": "RANGING", "confidence": 40}
+
+    monkeypatch.setattr(handlers, "_regime_via_mcp", _fake)
+    return asked
+
+
+def test_coin_alone_runs_btc_1h_and_c6_verbatim_for_the_served_set(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _serve(monkeypatch, _caps(list(SERVED_4)))
-    usage = handle_regime(tmp_db, 1, "u", "en", ["BTC"])
-    assert C5_SERVED_4 in usage
+    asked = _regime_asks(monkeypatch)
+    reply = handle_regime(tmp_db, 1, "u", "en", ["BTC"])
+    assert asked == [("BTC", "1h", "BINANCE")]
+    assert str(reply).startswith(REGIME_BTC_TITLE)
     assert C6_SERVED_4 in messages.help_message(200, 100)
 
 
-def test_c5_c6_render_a_synthetic_five_element_set(
+def test_coin_alone_runs_btc_1h_and_c6_renders_a_synthetic_five_element_set(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No literal remains: a set no copy ever typed renders through both surfaces."""
+    """No literal remains: a set no copy ever typed renders through /help."""
     _serve(monkeypatch, _caps(["5m", "15m", "1h", "4h", "1d"]))
-    usage = handle_regime(tmp_db, 1, "u", "en", ["BTC"])
-    assert "Regime works on 5m, 15m, 1h, 4h, or 1d. Exchange optional (default Binance)." in usage
+    asked = _regime_asks(monkeypatch)
+    reply = handle_regime(tmp_db, 1, "u", "en", ["BTC"])
+    assert asked == [("BTC", "1h", "BINANCE")]
+    assert str(reply).startswith(REGIME_BTC_TITLE)
     help_text = messages.help_message(200, 100)
     assert "the market's mood, 5m/15m/1h/4h/1d (default BTC 1h Binance)" in help_text
     assert "15m/1h/4h/1d (default" not in help_text.replace("5m/15m/1h/4h/1d", "")
 
 
-def test_c5_for_the_fallback_set_is_the_pre_wave_line(
+def test_coin_alone_runs_btc_1h_for_the_fallback_set(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _serve(monkeypatch, _caps(None))
-    usage = handle_regime(tmp_db, 1, "u", "en", ["BTC"])
-    assert "Regime works on 1h, 4h, or 1d. Exchange optional (default Binance)." in usage
+    asked = _regime_asks(monkeypatch)
+    reply = handle_regime(tmp_db, 1, "u", "en", ["BTC"])
+    assert asked == [("BTC", "1h", "BINANCE")]
+    assert str(reply).startswith(REGIME_BTC_TITLE)
     assert "the market's mood, 1h/4h/1d (default BTC 1h Binance)" in messages.help_message(200, 100)
 
 

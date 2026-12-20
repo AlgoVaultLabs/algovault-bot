@@ -101,9 +101,18 @@ def test_scan_wizard_grid_keeps_1m_because_it_also_serves_on_demand_scan() -> No
 
 # ── handlers: push refuses, on-demand and REMOVAL still accept ──────────────────
 
-def test_scanwatch_push_parse_rejects_1m() -> None:
-    with pytest.raises(ValidationError):
-        handlers._parse_scanwatch_args(["20", "1m", "BINANCE"])
+def test_scanwatch_push_parse_reads_1m_as_missing_and_takes_the_15m_default(tmp_db) -> None:
+    # TG-FORGIVING-W1 (ruling Q2 A): this used to assert the push refusal on a typed 1m. Under
+    # "a timeframe the command cannot serve counts as missing" + copy rule 4, the push floor now
+    # holds by reading 1m as missing: /scanwatch takes its 15m default and never schedules 1m.
+    _, tf, _, _, _ = handlers._parse_scanwatch_args(["20", "1m", "BINANCE"])
+    assert tf == "15m"
+
+    reply = handlers.handle_scanwatch(tmp_db, 1, "u", "en", ["20", "1m", "BINANCE"])
+    rows = tmp_db.list_scan_watches(1)
+    assert [r["timeframe"] for r in rows] == ["15m"]
+    assert all(r["timeframe"] != "1m" for r in rows)
+    assert "15m" in reply
 
 
 def test_on_demand_scan_parse_still_accepts_1m() -> None:
