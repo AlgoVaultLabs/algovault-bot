@@ -874,6 +874,9 @@ REFUSAL_LANES: Final[dict[str, Literal["push", "pull", "followup"]]] = {
     # function that reads the decision, and `wall_followup_pass` does not exist until CH2. CH1
     # shipped the Literal and the gate's `followup` rule; this is the entry that arms them.
     "wall_followup_pass": "followup",
+    # TG-CHECK-W1 CH2 — `/check`, the pre-trade check. The user is waiting on the answer, so its
+    # refusal is the returned wall (`build_check_refusal_text`), never a push.
+    "handle_check": "pull",
 }
 
 
@@ -1118,6 +1121,42 @@ def build_plan_refusal_text(db: Database, chat_id: int, state: QuotaState) -> Mo
         next_plan=nxt,
         top_of_ladder=top,
     )
+
+
+def build_check_refusal_text(db: Database, chat_id: int, state: QuotaState) -> MoneyNotice:
+    """`/check`'s wall — TG-CHECK-W1 CH2, instrument contract IC5 (`audits/TG-CHECK-60D-preregistration.md`).
+
+    The body is today's wall, word for word: `build_refusal_text` for the free lane and
+    `build_plan_refusal_text` for the paid one, the same choice `refuse_and_notify` makes. Only the
+    keyboard is re-keyed, so every link `/check` shows carries `utm_source=tg_bot` and
+    `utm_campaign=tg_check` — the `Pay monthly instead` swap too, because its campaign rides the
+    callback this picker mints (`plans:monthly:tg_check`). The rung rule is the wall's own: the
+    free lane offers the full ladder, the paid lane `picker_above_tier`, and a wall with no
+    keyboard (the top of the ladder) stays without one.
+
+    🛑 THE CAMPAIGN IS A QUOTED LITERAL AT THIS SITE, and this function is the only place in `src/`
+    that names it (IC6). `tests/test_signup_url_source.py` inventories campaign tags by regex over
+    this module and sees only a literal second argument; a variable here would make the tag
+    invisible while that gate still passed. The body carries no URL, so this keyboard is the only
+    money link on the notice — nothing in the text can disagree with it.
+    """
+    from .keyboards import plan_picker_kb
+    from .notices import MoneyNotice
+
+    wall = (
+        build_plan_refusal_text(db, chat_id, state)
+        if state.is_paid
+        else build_refusal_text(db, chat_id, state)
+    )
+    markup = None
+    if wall.markup is not None:
+        markup = plan_picker_kb(
+            resolve_ladder(db),
+            "tg_check",
+            db.get_acquisition_source(chat_id),
+            above_tier=picker_above_tier(state) if state.is_paid else None,
+        )
+    return MoneyNotice(text=wall.text, markup=markup, campaign="tg_check")
 
 
 #: The self-serve ladder's rungs, LOWEST FIRST — the only values `picker_above_tier` returns

@@ -1,7 +1,7 @@
 {
   "server": "crypto-quant-signal-mcp",
   "version": "1.36.0",
-  "_note": "Committed offline fallback for the TG bot (Tier 2 of capabilities.fetch_capabilities). Refreshed 2026-11-27 by TG-REGIME-15M-W1 from the live GET https://api.algovault.com/capabilities (server 1.36.0), once REGIME-15M-SERVE-W1 had published tools[].timeframes. Regenerate it from the live projection whenever the registry changes (FEATURE-PARITY-CHANNELS-W1 CH3).",
+  "_note": "Committed offline fallback for the TG bot (Tier 2 of capabilities.fetch_capabilities). Refreshed 2026-11-27 by TG-REGIME-15M-W1 from the live GET https://api.algovault.com/capabilities (server 1.36.0), once REGIME-15M-SERVE-W1 had published tools[].timeframes. Regenerate it from the live projection whenever the registry changes (FEATURE-PARITY-CHANNELS-W1 CH3). TG-CHECK-W1 CH2 changed one byte by hand: pre_trade_check channels.bot false -> true, the registry row that lands with /check; every other byte is the 2026-11-27 snapshot.",
   "tools": [
     {
       "name": "get_trade_call",
@@ -209,7 +209,7 @@
       "channels": {
         "mcp": true,
         "httpX402": true,
-        "bot": false,
+        "bot": true,
         "webhook": false,
         "a2mcp": false,
         "acp": false

@@ -166,7 +166,9 @@ DIGEST_SOURCE_MIGRATIONS = (
 # Allowed alerts_fired.source values (BOT-DIGEST-COUNT-ALL-CALLS-W1). 'watch'|'scanwatch'|
 # 'scan' are wired this wave; 'webhook'|'batch' are reserved for forward delivery paths
 # (webhook top:N, batch tools) so they record correctly the day they ship.
-ALLOWED_ALERT_SOURCES = frozenset({"watch", "scanwatch", "scan", "webhook", "batch"})
+# TG-CHECK-W1 CH2 (instrument contract IC1): 'check' — one delivered `/check` answer, written
+# by `quota.record_call_delivered` (kind 'call') once Telegram accepted it.
+ALLOWED_ALERT_SOURCES = frozenset({"watch", "scanwatch", "scan", "webhook", "batch", "check"})
 
 # BOT-DIGEST-QUOTA-NOTICES-W1 (2026-06-15) — per-notice log for quota-exhausted
 # trade-call notices, so the daily digest + admin /stats can surface a rolling

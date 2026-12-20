@@ -45,6 +45,9 @@ BOT_TOOL_SURFACE: dict[str, dict[str, Any]] = {
     # BOT-FUNDING-SOT-W1 (2026-06-15): scan_funding_arb flipped channels.bot=true
     # in the MCP registry → its command surfaces here as /funding.
     "scan_funding_arb": {"kind": "command", "commands": ["funding"]},
+    # TG-CHECK-W1 CH2: pre_trade_check flipped channels.bot=true in the MCP registry → its
+    # command surfaces here as /check.
+    "pre_trade_check": {"kind": "command", "commands": ["check"]},
 }
 
 _FALLBACK_PATH = Path(__file__).resolve().parent / "capabilities-fallback.json"
