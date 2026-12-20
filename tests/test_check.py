@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -853,6 +853,20 @@ PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None,
     ("BTC long stop 1.5%", ("BTC", "long", 1000, None, 1.5)),
     ("BTC long 10x SL 2 tp 4", ("BTC", "long", 1000, 10, 2)),
     ("BTC long sl 80", ("BTC", "long", 1000, None, None)),    # a stop the tool refuses: ignored
+    # review 2: a value parse_value reads whole is never split; every stop / target marker
+    ("BTC long stop 1,5%", ("BTC", "long", 1000, None, 1.5)),
+    ("BTC long sl 2,5%", ("BTC", "long", 1000, None, 2.5)),
+    ("BTC long stop loss 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long stop-loss 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long sl2", ("BTC", "long", 1000, None, 2)),
+    ("btc long take profit 3", ("BTC", "long", 1000, None, None)),
+    ("BTC long Stoploss 1,5", ("BTC", "long", 1000, None, 1.5)),
+    ("BTC long sl2% tp3", ("BTC", "long", 1000, None, 2)),
+    ("BTC long stop1.5 take-profit 4", ("BTC", "long", 1000, None, 1.5)),
+    ("BTC long target 3 500", ("BTC", "long", 500, None, None)),
+    ("BTC long sl: 2", ("BTC", "long", 1000, None, 2)),
+    ("BTC long 1,5x", ("BTC", "long", 1000, 1.5, None)),      # the leverage prompt reads 1.5 too
+    ("BTC long 2,5k", ("BTC", "long", 2500, None, None)),
 ]
 
 
@@ -860,6 +874,39 @@ PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None,
 def test_the_parser_is_forgiving(line: str, want: tuple) -> None:
     got = parse_line(line.split())
     assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == want
+
+
+#: Copy v3 §7's stop forms, plus `2,5%` (review 2), and every stop marker the ruling names.
+COPY_STOP_FORMS: Final = ("1.5", "1.5%", "1,5", "stop 1.5", "sl 1.5", "2,5%")
+STOP_MARKERS: Final = ("sl", "stop", "stop loss", "stop-loss", "stoploss")
+TARGET_MARKERS: Final = ("tp", "target", "take profit", "take-profit")
+
+
+@pytest.mark.parametrize("marker", STOP_MARKERS)
+@pytest.mark.parametrize("form", COPY_STOP_FORMS)
+def test_a_typed_stop_reads_as_the_stop_prompt_reads_it(marker: str, form: str) -> None:
+    """Single derivation: `/check BTC long <marker> <form>` → parse_value("stop", form)."""
+    want = parse_value("stop", form)
+    assert want is not None
+    for line in (f"BTC long {marker} {form}", f"{marker} {form} BTC long"):
+        got = parse_line(line.split())
+        assert (got.coin, got.side, got.size_usd, got.stop_pct) == ("BTC", "long", 1000, want), line
+    if " " not in form:  # attached to the marker: `sl2`, `stop1.5`, `stop loss1,5`
+        got = parse_line(f"BTC long {marker}{form}".split())
+        assert (got.coin, got.size_usd, got.stop_pct) == ("BTC", 1000, want), marker + form
+
+
+@pytest.mark.parametrize("marker", TARGET_MARKERS)
+@pytest.mark.parametrize("form", ("3", "3%", "2,5%", "1.5"))
+def test_a_typed_target_and_its_number_are_skipped(marker: str, form: str) -> None:
+    for line in (f"BTC long {marker} {form}", f"BTC long {marker}{form}"):
+        got = parse_line(line.split())
+        assert (got.coin, got.side, got.size_usd, got.stop_pct) == ("BTC", "long", 1000, None), line
+
+
+@pytest.mark.parametrize("token", ["1,5%", "2,5%", "1.5%", "1,5", "2,5k", "1,5x", "x1,5", "sl1,5%"])
+def test_the_tokenizer_never_splits_a_value_it_can_read_whole(token: str) -> None:
+    assert check._tokens([token]) == [token]
 
 
 def _warm_universe(monkeypatch: pytest.MonkeyPatch, coins: list[str]) -> None:

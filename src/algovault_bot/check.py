@@ -170,16 +170,29 @@ _FILLER: Final = frozenset({
     "order", "please", "pls", "perp", "perps", "position", "size", "the", "to", "trade", "usd",
     "usdc", "usdt", "with", "x",
 })
-#: `sl 2` / `stop 2%`: the number right after is the stop %. `tp 3`: the number after is skipped.
-#: Neither word is ever the coin.
-_STOP_WORDS: Final = frozenset({"sl", "stop"})
-_TARGET_WORDS: Final = frozenset({"tp"})
+#: A stop marker: the number right after it — spaced (`sl 2`), attached (`sl2`, `stop1.5%`) or
+#: after `:`/`=` — is the stop %, read by `parse_value("stop", …)` like the stop prompt's reply.
+#: A target marker: it and its number are skipped. No marker is ever the coin. The two-word forms
+#: (`stop loss`, `take profit`) are joined into the hyphenated one by `_tokens`.
+_STOP_MARKERS: Final = ("stop-loss", "stoploss", "stop", "sl")
+_TARGET_MARKERS: Final = ("take-profit", "target", "tp")
+_TWO_WORD_MARKERS: Final[dict[str, str]] = {"stop": "loss", "take": "profit"}
 _NUM: Final = r"\d[\d,]*(?:\.\d+)?"
+#: A number as a stop is typed: `2`, `1.5%`, `1,5`, `2,5%`.
 _MARKED_VALUE: Final = re.compile(rf"^{_NUM}%?$")
+_MARKER_TOKEN: Final = re.compile(
+    rf"^(?P<m>{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS))})[:=]?(?P<v>{_NUM}%?)?$"
+)
 _SIZE_TOKEN: Final = re.compile(rf"^\$?(?P<n>{_NUM})(?P<k>k)?(?:\$|usd|usdt|usdc)?$")
 _LEVERAGE_TOKEN: Final = re.compile(rf"^(?:x(?P<a>{_NUM})|(?P<b>{_NUM})x)$")
 _TIMEFRAME_TOKEN: Final = re.compile(r"^\d+[mhdw]$")
-_NUMERIC_TOKEN: Final = re.compile(rf"^\$?{_NUM}k?(?:\$|usd|usdt|usdc)?$")
+#: A token `parse_value` reads whole — a size, a leverage, a percent, or any of them attached to a
+#: marker (`2,5k`, `1,5x`, `x1,5`, `1,5%`, `sl1,5%`, `loss2`). `_tokens` never splits one on its
+#: comma: a decimal comma is part of the number (review 2: `1,5%` was read as 1).
+_WHOLE_TOKEN: Final = re.compile(
+    rf"^(?:(?:{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS + ('loss', 'profit')))})[:=]?)?"
+    rf"(?:\$?{_NUM}(?:k|x|%)?(?:\$|usd|usdt|usdc)?|x{_NUM})$"
+)
 _COIN_TOKEN: Final = re.compile(r"^[A-Z0-9][A-Z0-9.\-]*$")
 _QUOTE_SUFFIX: Final = re.compile(r"[-/]?(?:USDT|USDC|USD|PERP)$")
 
@@ -256,11 +269,12 @@ def _coin_of(token: str) -> str | None:
 
 
 def _tokens(words: list[str]) -> list[str]:
-    """Whitespace words, split again on commas that are not inside a number, with `10 x` and
-    `x 10` joined into one leverage token."""
+    """Whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`), with
+    `10 x` and `x 10` joined into one leverage token and `stop loss` / `take profit` into one
+    marker (`stop loss2` → `stop-loss2`)."""
     out: list[str] = []
     for word in " ".join(words).split():
-        out.extend([word] if _NUMERIC_TOKEN.fullmatch(word.lower()) else
+        out.extend([word] if _WHOLE_TOKEN.fullmatch(word.lower()) else
                    [p for p in word.split(",") if p])
     merged: list[str] = []
     i = 0
@@ -273,6 +287,13 @@ def _tokens(words: list[str]) -> list[str]:
             continue
         if cur.lower() == "x" and re.fullmatch(_NUM, nxt):
             merged.append("x" + nxt)
+            i += 2
+            continue
+        second = _TWO_WORD_MARKERS.get(cur.lower())
+        if second is not None and nxt.lower().startswith(second) and _MARKER_TOKEN.fullmatch(
+            f"{cur}-{nxt}".lower()
+        ):
+            merged.append(f"{cur}-{nxt}")
             i += 2
             continue
         merged.append(cur)
@@ -309,8 +330,9 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
 
     Any order, any case. `buy`/`sell` are long/short, and a one-letter slip of `long` or `short`
     still counts. A number is the size (`500`, `2k`, `$2,000`), `10x` the leverage, and a number
-    right after `sl` or `stop` the stop % (read as the stop prompt reads it); one after `tp` is
-    skipped. Words it does not know are ignored: when several could be the coin, a coin the warm
+    after a stop marker (`sl`, `stop`, `stop loss`, `stop-loss`, `stoploss`; spaced or attached)
+    the stop %, read by `parse_value("stop", …)` as the stop prompt reads it; a target marker
+    (`tp`, `target`, `take profit`, `take-profit`) and its number are skipped. Words it does not know are ignored: when several could be the coin, a coin the warm
     asset universe lists wins, then one of QUICK_COINS or `known` (the chat's watched coins), then
     the first. A value the tool would refuse is ignored too, so the default stands — the answer's
     first line shows what was checked.
@@ -327,11 +349,15 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
         token = tokens[i]
         low = token.lower()
         i += 1
-        if low in _STOP_WORDS or low in _TARGET_WORDS:
-            if i < len(tokens) and _MARKED_VALUE.fullmatch(tokens[i]):
-                if low in _STOP_WORDS and stop is None:
-                    stop = parse_value("stop", tokens[i])
+        if marker := _MARKER_TOKEN.fullmatch(low):
+            value = marker.group("v")
+            if value is None and i < len(tokens) and tokens[i] in (":", "="):
                 i += 1
+            if value is None and i < len(tokens) and _MARKED_VALUE.fullmatch(tokens[i]):
+                value = tokens[i]
+                i += 1
+            if value is not None and marker.group("m") in _STOP_MARKERS and stop is None:
+                stop = parse_value("stop", value)
             continue
         if _side_of(token, typos=False):
             continue
