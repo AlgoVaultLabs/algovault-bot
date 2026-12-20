@@ -33,6 +33,11 @@ TWO IN-PROCESS MAPS, by design (the wizards' ConversationHandler state is in-pro
 and `_PENDING` maps an `Others` prompt to the answer it re-checks. A restart forgets both: a
 `📋 All the numbers` tap then runs the check again, and a reply to a forgotten prompt gets the
 failure reply, so nothing ends in silence.
+
+ONE CAP (review 1, F5): a chat's tool calls that end without an answer — a failure, a timeout, a
+coin the tool does not list — cost no alert, so they are capped at `UNMETERED_CAP` in any
+`UNMETERED_WINDOW_S`, counting calls still in flight. Past it the chat gets the failure reply and
+no call is made. A delivered (metered) answer never counts.
 """
 from __future__ import annotations
 
@@ -41,8 +46,9 @@ import json
 import logging
 import math
 import re
-from collections import OrderedDict
-from collections.abc import Callable, Mapping
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Final, Generic, Literal, TypeVar
 
@@ -55,7 +61,7 @@ from telegram import (
 )
 from telegram.ext import filters
 
-from . import messages
+from . import asset_universe, messages
 from .alert_engine import call_tool_async
 from .db import Database
 from .mcp_client import from_env
@@ -164,7 +170,12 @@ _FILLER: Final = frozenset({
     "order", "please", "pls", "perp", "perps", "position", "size", "the", "to", "trade", "usd",
     "usdc", "usdt", "with", "x",
 })
+#: `sl 2` / `stop 2%`: the number right after is the stop %. `tp 3`: the number after is skipped.
+#: Neither word is ever the coin.
+_STOP_WORDS: Final = frozenset({"sl", "stop"})
+_TARGET_WORDS: Final = frozenset({"tp"})
 _NUM: Final = r"\d[\d,]*(?:\.\d+)?"
+_MARKED_VALUE: Final = re.compile(rf"^{_NUM}%?$")
 _SIZE_TOKEN: Final = re.compile(rf"^\$?(?P<n>{_NUM})(?P<k>k)?(?:\$|usd|usdt|usdc)?$")
 _LEVERAGE_TOKEN: Final = re.compile(rf"^(?:x(?P<a>{_NUM})|(?P<b>{_NUM})x)$")
 _TIMEFRAME_TOKEN: Final = re.compile(r"^\d+[mhdw]$")
@@ -269,22 +280,59 @@ def _tokens(words: list[str]) -> list[str]:
     return merged
 
 
-def parse_line(words: list[str]) -> Draft:
+def _warm_universe() -> frozenset[str]:
+    """The asset universe as `asset_universe`'s cache holds it right now: empty when that cache is
+    cold or past its TTL. It never fetches — a typed line must not wait on a resource read."""
+    perf = asset_universe._cached_perf
+    if not isinstance(perf, dict):
+        return frozenset()
+    if time.time() - asset_universe._cached_at >= asset_universe._CACHE_TTL_SECONDS:
+        return frozenset()
+    by_asset = perf.get("byAsset")
+    return frozenset(str(k).upper() for k in by_asset) if isinstance(by_asset, dict) else frozenset()
+
+
+def _pick_coin(candidates: list[str], known: Collection[str]) -> str | None:
+    """Of the words that could be the coin: one in the warm asset universe, else one in
+    QUICK_COINS or the chat's watched coins, else the first."""
+    if not candidates:
+        return None
+    for pool in (_warm_universe(), frozenset(QUICK_COINS) | {k.upper() for k in known}):
+        hit = next((c for c in candidates if c in pool), None)
+        if hit is not None:
+            return hit
+    return candidates[0]
+
+
+def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
     """`/check`'s words → a draft, forgivingly (copy v3, "Typing is forgiving").
 
     Any order, any case. `buy`/`sell` are long/short, and a one-letter slip of `long` or `short`
-    still counts. A number is the size (`500`, `2k`, `$2,000`), `10x` the leverage. A word it does
-    not know is ignored; the first word that can be a ticker is the coin. A value the tool would
-    refuse is ignored too, so the default stands — the answer's first line shows what was checked.
+    still counts. A number is the size (`500`, `2k`, `$2,000`), `10x` the leverage, and a number
+    right after `sl` or `stop` the stop % (read as the stop prompt reads it); one after `tp` is
+    skipped. Words it does not know are ignored: when several could be the coin, a coin the warm
+    asset universe lists wins, then one of QUICK_COINS or `known` (the chat's watched coins), then
+    the first. A value the tool would refuse is ignored too, so the default stands — the answer's
+    first line shows what was checked.
     """
     tokens = _tokens(words)
     exact_side = next((s for t in tokens if (s := _side_of(t, typos=False))), None)
-    coin: str | None = None
+    candidates: list[str] = []
     side: Side | None = exact_side
     size: float | None = None
     leverage: float | None = None
-    for token in tokens:
+    stop: float | None = None
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
         low = token.lower()
+        i += 1
+        if low in _STOP_WORDS or low in _TARGET_WORDS:
+            if i < len(tokens) and _MARKED_VALUE.fullmatch(tokens[i]):
+                if low in _STOP_WORDS and stop is None:
+                    stop = parse_value("stop", tokens[i])
+                i += 1
+            continue
         if _side_of(token, typos=False):
             continue
         if exact_side is None and side is None and (typo := _side_of(token, typos=True)):
@@ -301,9 +349,12 @@ def parse_line(words: list[str]) -> Draft:
             continue
         if _TIMEFRAME_TOKEN.fullmatch(low) or low in _FILLER:
             continue
-        if coin is None:
-            coin = _coin_of(token)
-    return Draft(coin, side, DEFAULT_SIZE_USD if size is None else size, leverage, None)
+        if (coin := _coin_of(token)) is not None and coin not in candidates:
+            candidates.append(coin)
+    return Draft(
+        _pick_coin(candidates, known), side, DEFAULT_SIZE_USD if size is None else size,
+        leverage, stop,
+    )
 
 
 _VALUE_NUMBER: Final = re.compile(rf"(?P<n>{_NUM})\s*(?P<k>k\b)?")
@@ -558,8 +609,8 @@ def _with(draft: Draft, field: Field, value: float | None) -> Draft:
     return replace(draft, stop_pct=value)
 
 
-def coin_kb(db: Database, chat_id: int, draft: Draft) -> InlineKeyboardMarkup:
-    """BTC ETH SOL, then up to three coins this chat watches. Each tap keeps the rest of the line."""
+def watched_coins(db: Database, chat_id: int) -> list[str]:
+    """The coins this chat watches, as tickers, outside QUICK_COINS, first-seen order."""
     watched: list[str] = []
     try:
         rows = db.list_watches(chat_id)
@@ -569,6 +620,12 @@ def coin_kb(db: Database, chat_id: int, draft: Draft) -> InlineKeyboardMarkup:
         coin = _coin_of(str(r["coin"]))
         if coin and coin not in QUICK_COINS and coin not in watched:
             watched.append(coin)
+    return watched
+
+
+def coin_kb(db: Database, chat_id: int, draft: Draft) -> InlineKeyboardMarkup:
+    """BTC ETH SOL, then up to three coins this chat watches. Each tap keeps the rest of the line."""
+    watched = watched_coins(db, chat_id)
     keyboard = [[_button(c, encode("c", replace(draft, coin=c))) for c in QUICK_COINS]]
     if watched:
         keyboard.append([_button(c, encode("c", replace(draft, coin=c)))
@@ -730,8 +787,20 @@ _LATEST: _Bounded[int, int] = _Bounded()
 #: (chat, answer message) while its check runs: a second tap on it starts nothing (ruling #2).
 _RUNNING: set[tuple[int, int]] = set()
 #: The handler group that forgets a chat's waiting prompt on a command or another flow's button.
-#: It runs before every other group and never stops an update.
-FORGET_GROUP: Final = -2
+#: A group of its own, ahead of every other (PTB runs at most one handler per group, so sharing
+#: one — `chat_member.HANDLER_GROUP` is -2 — would rest on registration order). Never stops an
+#: update.
+FORGET_GROUP: Final = -3
+
+# ── F5: the per-chat cap on unanswered tool calls ──
+UNMETERED_CAP: Final = 5
+UNMETERED_WINDOW_S: Final = 60.0
+#: Test seam: the clock the cap's window reads.
+_clock: Callable[[], float] = time.monotonic
+#: chat → tool calls running now (each counts toward the cap until it ends metered).
+_IN_FLIGHT: dict[int, int] = {}
+#: chat → when each of its recent calls ended without an answer.
+_UNMETERED: dict[int, deque[float]] = {}
 
 #: Mr.1's three prompts → the value each asks for.
 PROMPT_FIELD: Final[dict[str, Field]] = {
@@ -748,6 +817,31 @@ def reset_state() -> None:
     _PENDING.clear()
     _LATEST.clear()
     _RUNNING.clear()
+    _IN_FLIGHT.clear()
+    _UNMETERED.clear()
+
+
+def _may_call(chat_id: int) -> bool:
+    """Under the cap: calls in flight plus calls that ended unanswered in the window."""
+    ended = _UNMETERED.get(chat_id)
+    if ended is not None:
+        cutoff = _clock() - UNMETERED_WINDOW_S
+        while ended and ended[0] <= cutoff:
+            ended.popleft()
+        if not ended:
+            del _UNMETERED[chat_id]
+            ended = None
+    return _IN_FLIGHT.get(chat_id, 0) + (len(ended) if ended else 0) < UNMETERED_CAP
+
+
+def _settle(chat_id: int, *, metered: bool) -> None:
+    left = _IN_FLIGHT.get(chat_id, 1) - 1
+    if left > 0:
+        _IN_FLIGHT[chat_id] = left
+    else:
+        _IN_FLIGHT.pop(chat_id, None)
+    if not metered:
+        _UNMETERED.setdefault(chat_id, deque()).append(_clock())
 
 
 def _wait_for(chat_id: int, prompt_id: int, pending: _Pending) -> None:
@@ -875,7 +969,31 @@ async def run_check(
 
     Returns True iff an answer was delivered — and then, and only then, writes the one `check` row
     (`record_call_delivered`, which also meters it). A check without an answer turns `screen` into
-    the failure reply (or, for a coin the tool does not list, the coin prompt) and writes nothing."""
+    the failure reply (or, for a coin the tool does not list, the coin prompt) and writes nothing.
+    A chat at the cap (`UNMETERED_CAP`) gets the failure reply with no call at all."""
+    if not _may_call(chat_id):
+        await _show(screen, fallback, copy.failed, None)
+        log.info(json.dumps({"event": "check_capped", "chat_id": chat_id}))
+        return False
+    _IN_FLIGHT[chat_id] = _IN_FLIGHT.get(chat_id, 0) + 1
+    metered = False
+    try:
+        metered = await _call_and_show(db, chat_id, req, screen, copy, fallback=fallback, view=view)
+    finally:
+        _settle(chat_id, metered=metered)
+    return metered
+
+
+async def _call_and_show(
+    db: Database,
+    chat_id: int,
+    req: CheckRequest,
+    screen: Screen,
+    copy: CheckCopy,
+    *,
+    fallback: Any,
+    view: Literal["answer", "numbers"],
+) -> bool:
     outcome = await fetch_check(req)
     if isinstance(outcome, CheckError):
         if outcome.code == ERR_COIN_NOT_LISTED:
@@ -988,7 +1106,8 @@ async def on_command(db: Database, chat_id: int, message: Any, words: list[str])
     if wall is not None:
         await send_reply(message, wall)
         return
-    await _advance(db, chat_id, parse_line(words), query=None, origin=message)
+    await _advance(db, chat_id, parse_line(words, watched_coins(db, chat_id)), query=None,
+                   origin=message)
 
 
 async def on_callback(db: Database, chat_id: int, query: Any) -> None:

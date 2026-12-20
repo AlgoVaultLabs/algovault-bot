@@ -2399,7 +2399,8 @@ def register_handlers(app: Application, db: Database) -> None:
     # a check waits up to 20 s on the tool, and no other chat waits behind it. The text handler
     # sits in group 0 BEFORE the wizards; its filter matches only a reply to one of the three
     # prompts or a chat's text while its prompt waits, so every other text passes by. A command or
-    # another flow's button clears the waiting prompt first (`FORGET_GROUP`, ahead of every group).
+    # another flow's button clears the waiting prompt first (`FORGET_GROUP`, a group of its own
+    # ahead of every other, so it never shares one with the block record).
     app.add_handler(TypeHandler(Update, _check_forget), group=check.FORGET_GROUP)
     app.add_handler(CommandHandler("check", _check, block=False))
     app.add_handler(CallbackQueryHandler(_on_check_callback, pattern=check.CALLBACK_PATTERN, block=False))

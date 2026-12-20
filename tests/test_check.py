@@ -30,7 +30,7 @@ from telegram import InlineKeyboardMarkup, Message
 from telegram.ext import CallbackQueryHandler
 
 from algovault_bot import capabilities as cap
-from algovault_bot import check, keyboards, quota
+from algovault_bot import asset_universe, check, keyboards, quota
 from algovault_bot.check import CheckCopy, CheckError, CheckRequest, CheckResult
 from algovault_bot.db import ALLOWED_ALERT_SOURCES, Database
 from algovault_bot.handlers import register_handlers
@@ -84,6 +84,7 @@ COPY = CheckCopy(
 @pytest.fixture(autouse=True)
 def _fresh_check_state() -> None:
     check.reset_state()
+    asset_universe._reset_cache_for_test()  # every test starts with a cold asset-universe cache
 
 
 def _check_rows(db: Database, chat_id: int) -> int:
@@ -812,43 +813,88 @@ def test_the_start_line_follows_the_call_line() -> None:
 
 # ── 3.2 the forgiving parser ────────────────────────────────────────────────────
 
-PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None]]] = [
-    ("BTC long", ("BTC", "long", 1000, None)),
-    ("long BTC", ("BTC", "long", 1000, None)),
-    ("btc LONG", ("BTC", "long", 1000, None)),
-    ("eth short", ("ETH", "short", 1000, None)),
-    ("SOL buy", ("SOL", "long", 1000, None)),
-    ("doge sell", ("DOGE", "short", 1000, None)),
-    ("BTC long 500", ("BTC", "long", 500, None)),
-    ("BTC long 2k", ("BTC", "long", 2000, None)),
-    ("BTC long $2,000", ("BTC", "long", 2000, None)),
-    ("BTC long 10x", ("BTC", "long", 1000, 10)),
-    ("10x 2.5k short eth", ("ETH", "short", 2500, 10)),
-    ("BTC long x20", ("BTC", "long", 1000, 20)),
-    ("BTC long 5 x", ("BTC", "long", 1000, 5)),
-    ("BTC lnog", ("BTC", "long", 1000, None)),        # typo: two letters swapped
-    ("BTC shrot", ("BTC", "short", 1000, None)),      # typo: two letters swapped
-    ("BTC shrt", ("BTC", "short", 1000, None)),       # typo: a letter dropped
-    ("BTC loong", ("BTC", "long", 1000, None)),       # typo: a letter added
-    ("BTC", ("BTC", None, 1000, None)),
-    ("long", (None, "long", 1000, None)),
-    ("", (None, None, 1000, None)),
-    ("BTCUSDT long", ("BTC", "long", 1000, None)),
-    ("$eth short", ("ETH", "short", 1000, None)),
-    ("pls check BTC long for 500 usd", ("BTC", "long", 500, None)),
-    ("BTC long 1h", ("BTC", "long", 1000, None)),     # a timeframe word is ignored
-    ("BTC long 500x", ("BTC", "long", 1000, None)),   # beyond the tool's 200x: ignored
-    ("BTC long 0", ("BTC", "long", 1000, None)),      # not an order size: ignored
-    ("BTC,long", ("BTC", "long", 1000, None)),
-    ("ETH short 2500 usd", ("ETH", "short", 2500, None)),
+PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None, float | None]]] = [
+    ("BTC long", ("BTC", "long", 1000, None, None)),
+    ("long BTC", ("BTC", "long", 1000, None, None)),
+    ("btc LONG", ("BTC", "long", 1000, None, None)),
+    ("eth short", ("ETH", "short", 1000, None, None)),
+    ("SOL buy", ("SOL", "long", 1000, None, None)),
+    ("doge sell", ("DOGE", "short", 1000, None, None)),
+    ("BTC long 500", ("BTC", "long", 500, None, None)),
+    ("BTC long 2k", ("BTC", "long", 2000, None, None)),
+    ("BTC long $2,000", ("BTC", "long", 2000, None, None)),
+    ("BTC long 10x", ("BTC", "long", 1000, 10, None)),
+    ("10x 2.5k short eth", ("ETH", "short", 2500, 10, None)),
+    ("BTC long x20", ("BTC", "long", 1000, 20, None)),
+    ("BTC long 5 x", ("BTC", "long", 1000, 5, None)),
+    ("BTC lnog", ("BTC", "long", 1000, None, None)),        # typo: two letters swapped
+    ("BTC shrot", ("BTC", "short", 1000, None, None)),      # typo: two letters swapped
+    ("BTC shrt", ("BTC", "short", 1000, None, None)),       # typo: a letter dropped
+    ("BTC loong", ("BTC", "long", 1000, None, None)),       # typo: a letter added
+    ("BTC", ("BTC", None, 1000, None, None)),
+    ("long", (None, "long", 1000, None, None)),
+    ("", (None, None, 1000, None, None)),
+    ("BTCUSDT long", ("BTC", "long", 1000, None, None)),
+    ("$eth short", ("ETH", "short", 1000, None, None)),
+    ("pls check BTC long for 500 usd", ("BTC", "long", 500, None, None)),
+    ("BTC long 1h", ("BTC", "long", 1000, None, None)),     # a timeframe word is ignored
+    ("BTC long 500x", ("BTC", "long", 1000, None, None)),   # beyond the tool's 200x: ignored
+    ("BTC long 0", ("BTC", "long", 1000, None, None)),      # not an order size: ignored
+    ("BTC,long", ("BTC", "long", 1000, None, None)),
+    ("ETH short 2500 usd", ("ETH", "short", 2500, None, None)),
+    # review 1, F2: a word it doesn't know never takes the coin's place
+    ("i want to long BTC", ("BTC", "long", 1000, None, None)),
+    ("go long eth", ("ETH", "long", 1000, None, None)),
+    ("should i short sol", ("SOL", "short", 1000, None, None)),
+    ("can i long btc", ("BTC", "long", 1000, None, None)),
+    # a number right after sl / stop is the stop %; after tp it is skipped
+    ("BTC long sl 2", ("BTC", "long", 1000, None, 2)),
+    ("long btc 2k tp 3", ("BTC", "long", 2000, None, None)),
+    ("BTC long stop 1.5%", ("BTC", "long", 1000, None, 1.5)),
+    ("BTC long 10x SL 2 tp 4", ("BTC", "long", 1000, 10, 2)),
+    ("BTC long sl 80", ("BTC", "long", 1000, None, None)),    # a stop the tool refuses: ignored
 ]
 
 
 @pytest.mark.parametrize("line,want", PARSER_TABLE, ids=[t[0] or "<empty>" for t in PARSER_TABLE])
 def test_the_parser_is_forgiving(line: str, want: tuple) -> None:
     got = parse_line(line.split())
-    assert (got.coin, got.side, got.size_usd, got.leverage) == want
-    assert got.stop_pct is None  # copy v3: no typed stop
+    assert (got.coin, got.side, got.size_usd, got.leverage, got.stop_pct) == want
+
+
+def _warm_universe(monkeypatch: pytest.MonkeyPatch, coins: list[str]) -> None:
+    monkeypatch.setattr(asset_universe, "_cached_perf", {"byAsset": {c: {"count": 1} for c in coins}})
+    monkeypatch.setattr(asset_universe, "_cached_at", time.time())
+
+
+def test_with_a_cold_cache_and_no_known_coin_the_first_candidate_is_the_coin() -> None:
+    assert parse_line("want PEPE long".split()).coin == "WANT"
+
+
+def test_a_watched_coin_beats_an_unknown_word() -> None:
+    assert parse_line("want PEPE long".split(), ["PEPE"]).coin == "PEPE"
+
+
+def test_a_coin_in_the_warm_universe_comes_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    _warm_universe(monkeypatch, ["PEPE", "WIF"])
+    assert parse_line("want PEPE long".split()).coin == "PEPE"
+    assert parse_line("BTC WIF long".split()).coin == "WIF"  # the universe outranks QUICK_COINS
+    assert parse_line("want ZZZ long".split()).coin == "WANT"  # none known: the first stands
+
+
+def test_a_stale_universe_cache_is_not_warm(monkeypatch: pytest.MonkeyPatch) -> None:
+    _warm_universe(monkeypatch, ["PEPE"])
+    monkeypatch.setattr(asset_universe, "_cached_at", time.time() - 3600)
+    assert parse_line("want PEPE long".split()).coin == "WANT"
+
+
+def test_the_parser_never_fetches_the_universe(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _no_fetch(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("the parser fetched the asset universe")
+
+    monkeypatch.setattr(asset_universe, "from_env", _no_fetch)
+    monkeypatch.setattr(asset_universe, "_fetch_perf", _no_fetch)
+    assert parse_line("i want to long BTC".split()).coin == "BTC"
 
 
 def test_the_parser_table_has_at_least_15_lines_with_typos() -> None:
@@ -1411,3 +1457,128 @@ async def test_two_quick_taps_on_one_answer_give_one_call_and_one_row(
     assert _check_rows(tmp_db, 4165) == 2
     # and the answer showed "⏳ Checking BTC long…" with no buttons while it ran
     assert COPY_V3["checking"] in answer.edits
+
+
+# ── review 1 — F1: the forget handler has a group of its own ──────────────────────────────────
+
+
+def _registered(db: Database) -> list[tuple[Any, int]]:
+    app = _App()
+    register_handlers(app, db)  # type: ignore[arg-type]
+    return app.captured
+
+
+def test_the_forget_group_is_a_group_of_its_own(tmp_db: Database) -> None:
+    from telegram.ext import TypeHandler
+
+    from algovault_bot import chat_member
+
+    captured = _registered(tmp_db)
+    (forget,) = [(h, g) for h, g in captured if isinstance(h, TypeHandler)]
+    assert forget[1] == check.FORGET_GROUP
+    assert check.FORGET_GROUP != chat_member.HANDLER_GROUP
+    assert check.FORGET_GROUP not in {g for h, g in captured if h is not forget[0]}
+
+
+async def test_the_forget_handler_registered_first_still_lets_the_block_be_recorded(
+    tmp_db: Database,
+) -> None:
+    from telegram import Update, User
+    from telegram.ext import ApplicationBuilder, ChatMemberHandler, TypeHandler
+
+    from algovault_bot import chat_member
+
+    captured = _registered(tmp_db)
+    (forget,) = [h for h, _ in captured if isinstance(h, TypeHandler)]
+    (member,) = [h for h, _ in captured if isinstance(h, ChatMemberHandler)]
+    app = ApplicationBuilder().token("123456:TESTTOKEN").build()
+    app._initialized = True
+    app.bot._bot_user = User(id=7, first_name="bot", is_bot=True, username="algovaultofficialbot")
+    app.add_handler(forget, group=check.FORGET_GROUP)  # BEFORE the ChatMemberHandler
+    app.add_handler(member, group=chat_member.HANDLER_GROUP)
+    bot_user = {"id": 7, "is_bot": True, "first_name": "bot", "username": "algovaultofficialbot"}
+    payload = {
+        "update_id": 4190,
+        "my_chat_member": {
+            "chat": {"id": 4190, "type": "private", "first_name": "A"},
+            "from": {"id": 4190, "is_bot": False, "first_name": "A"},
+            "date": 1_797_300_000,
+            "old_chat_member": {"user": bot_user, "status": "member"},
+            "new_chat_member": {"user": bot_user, "status": "kicked", "until_date": 0},
+        },
+    }
+    await app.process_update(Update.de_json(payload, app.bot))
+    with tmp_db._cursor() as cur:
+        cur.execute("SELECT update_id, event FROM chat_member_events")
+        rows = [tuple(r) for r in cur.fetchall()]
+    assert rows == [(4190, "blocked")]
+
+
+# ── review 1 — F2 in the flow: the chat's watched coins outrank an unknown word ────────────────
+
+
+async def test_a_typed_line_prefers_the_chats_watched_coin(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    tmp_db.upsert_subscriber(4191, "u", "en")
+    tmp_db.add_watch(4191, "PEPE", "1h", "binance", "calls")
+    await bot.say(4191, "/check i want to long PEPE")
+    assert tool.calls[-1][1]["coin"] == "PEPE"
+
+
+async def test_a_typed_stop_reaches_the_tool(bot: _Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4192, "/check BTC long sl 2")
+    assert tool.calls[-1][1] == {"coin": "BTC", "side": "long", "sizeUsd": 1000, "stopPct": 2}
+
+
+# ── review 1 — F5: unanswered tool calls are capped per chat ──────────────────────────────────
+
+_UNLISTED = {"error": "coin_not_listed", "code": "coin_not_listed"}
+
+
+async def test_twenty_concurrent_unknown_coin_lines_make_at_most_five_calls(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch, _UNLISTED, sleep_s=0.05)
+    await asyncio.gather(*(bot.say(4193, "/check ZZZ long") for _ in range(20)))
+    assert len(tool.calls) <= check.UNMETERED_CAP == 5
+    assert _check_rows(tmp_db, 4193) == 0
+    failed = [m for m in bot.world.bot_msgs(4193) if m.text == COPY_V3["failed"]]
+    assert len(failed) >= 20 - check.UNMETERED_CAP  # past the cap: copy §9, no call
+
+
+async def test_past_the_cap_no_call_until_the_window_moves(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(check, "_clock", lambda: now[0])
+    tool = _tool(monkeypatch, _UNLISTED)
+    for _ in range(5):
+        await bot.say(4194, "/check ZZZ long")
+    assert len(tool.calls) == 5
+    tool.answer = LIVE_ANSWER
+    await bot.say(4194, "/check BTC long")  # a good line, but the chat is at the cap
+    assert len(tool.calls) == 5 and _check_rows(tmp_db, 4194) == 0
+    assert _last(bot, 4194).text == COPY_V3["failed"]
+    now[0] += check.UNMETERED_WINDOW_S
+    await bot.say(4194, "/check BTC long")
+    assert len(tool.calls) == 6 and _check_rows(tmp_db, 4194) == 1
+
+
+async def test_metered_answers_never_count_toward_the_cap(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    for _ in range(8):
+        await bot.say(4195, "/check BTC long")
+    assert len(tool.calls) == 8 and _check_rows(tmp_db, 4195) == 8
+
+
+async def test_the_cap_is_per_chat(bot: _Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = _tool(monkeypatch, _UNLISTED)
+    for _ in range(5):
+        await bot.say(4196, "/check ZZZ long")
+    await bot.say(4197, "/check ZZZ long")
+    assert len(tool.calls) == 6
