@@ -34,6 +34,13 @@ Return shapes
   ``False`` if the subscriber is blocked or 3 attempts all failed.
 
 Spec reference: ``Prompt/tg-broadcast-stack-w1.md`` Chapter C1.
+
+TG-ANNOUNCE-W1 — two keyword-only arguments, both None by default, and None changes nothing:
+- ``audience``: an :class:`Audience` picks the cohort in SQL instead of today's (not blocked, not
+  paused), with ONE reason per subscriber; the pick and a dry run's ``excluded`` breakdown both
+  project from it.
+- ``entities``: formatting entities, passed through ``outbound.push_message`` to
+  ``send_message``; ``parse_mode`` stays None.
 """
 from __future__ import annotations
 
@@ -42,10 +49,12 @@ import hashlib
 import logging
 import os
 import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Final
 
-from telegram import Bot, InlineKeyboardMarkup
+from telegram import Bot, InlineKeyboardMarkup, MessageEntity
 from telegram.error import Forbidden, TelegramError
 
 from . import outbound
@@ -153,12 +162,79 @@ def _list_non_blocked_chat_ids(db_path: str) -> list[int]:
         return []
 
 
+# ── TG-ANNOUNCE-W1: an audience chosen in SQL ────────────────────────────────────────────────────
+
+#: The reason a picked chat carries; every other reason is an exclusion.
+AUDIENCE_PICK: Final = "send"
+#: Exclusions, in the order a dry run reports them.
+EXCLUSION_REASONS: Final = ("blocked", "paused", "group", "new", "unparsed")
+
+#: Each subscriber's ONE reason. The WHENs are tried in order and a chat takes the first that
+#: applies, so every chat is counted once. Private = `chat_id > 0`. A `created_at` that
+#: `julianday` cannot read is `unparsed` and never sent. The age rule is
+#: `julianday(created_at) <= julianday(<send time>) - <min_age_days>`.
+_AUDIENCE_SQL: Final = (
+    "SELECT chat_id, CASE"
+    " WHEN bot_blocked_at IS NOT NULL THEN 'blocked'"
+    " WHEN paused_at IS NOT NULL THEN 'paused'"
+    " WHEN chat_id <= 0 THEN 'group'"
+    " WHEN julianday(created_at) IS NULL THEN 'unparsed'"
+    " WHEN julianday(created_at) <= julianday(:send_at) - :min_age_days THEN 'send'"
+    " ELSE 'new' END"
+    " FROM subscribers ORDER BY chat_id"
+)
+
+
+@dataclass(frozen=True)
+class Audience:
+    """An announcement's cohort: private chats (group chats never), neither blocked nor paused,
+    whose ``subscribers.created_at`` is at least ``min_age_days`` before the send."""
+
+    min_age_days: int
+
+
+def utc_now() -> datetime:
+    """The audience's clock: the send time its age rule is measured from (a test seam)."""
+    return datetime.now(timezone.utc)
+
+
+def audience_reasons(
+    db_path: str, audience: Audience, send_at: str | None = None
+) -> list[tuple[int, str]]:
+    """Every subscriber with the one reason it is or is not in ``audience`` (``AUDIENCE_PICK`` or
+    one of ``EXCLUSION_REASONS``), at ``send_at`` (19-char UTC; default: now).
+
+    Read-only (``dispatch_audit.open_read_only``). It raises on a DB it cannot read: an unreadable
+    DB is never an empty cohort, and a missing file is never created."""
+    from .dispatch_audit import open_read_only
+
+    at = send_at if send_at is not None else utc_now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = open_read_only(db_path)
+    try:
+        rows = conn.execute(
+            _AUDIENCE_SQL, {"send_at": at, "min_age_days": audience.min_age_days}
+        ).fetchall()
+    finally:
+        conn.close()
+    return [(int(r[0]), str(r[1])) for r in rows]
+
+
+def audience_breakdown(reasons: list[tuple[int, str]]) -> dict[str, int]:
+    """How many chats carry each reason — the pick first, then every exclusion (zeros included)."""
+    counts = {reason: 0 for reason in (AUDIENCE_PICK, *EXCLUSION_REASONS)}
+    for _chat_id, reason in reasons:
+        counts[reason] += 1
+    return counts
+
+
 async def _send_with_retry(
     bot: Bot,
     chat_id: int,
     text: str,
     db: Database | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
+    *,
+    entities: Sequence[MessageEntity] | None = None,
 ) -> tuple[bool, str]:
     """Send a single message with 3-attempt exponential backoff. Returns
     (success, reason_code). Forbidden short-circuits to (False, "blocked")
@@ -171,7 +247,11 @@ async def _send_with_retry(
     TG-STOP-PAUSE-W1 — the send leaves through ``outbound``, the one push seam. A push it refuses
     (a paused chat) short-circuits to (False, "refused"): no Telegram call, no retry, no backoff
     and no blocked mark.
+
+    TG-ANNOUNCE-W1 — ``entities`` reach ``send_message`` through the seam; None adds no keyword,
+    so the send is the same call as before.
     """
+    extra: dict[str, Any] = {} if entities is None else {"entities": entities}
     last_err: str = "unknown"
     for attempt in range(SEND_MAX_ATTEMPTS):
         try:
@@ -184,6 +264,7 @@ async def _send_with_retry(
                     disable_web_page_preview=True,
                     parse_mode=None,
                     reply_markup=reply_markup,
+                    **extra,
                 )
             if not sent:
                 return False, "refused"
@@ -217,6 +298,9 @@ async def send_broadcast_async(
     broadcast_type: str,
     dry_run: bool = False,
     reply_markup: InlineKeyboardMarkup | None = None,
+    *,
+    audience: Audience | None = None,
+    entities: Sequence[MessageEntity] | None = None,
 ) -> dict[str, Any]:
     """Async core for sendBroadcast — iterate non-blocked subscribers + fire.
 
@@ -227,10 +311,20 @@ async def send_broadcast_async(
     (callers want to count cohort without affecting state). Real fire
     DOES check before iterating; returns ``status="suppressed_duplicate"``
     when this event_id has already fired within the day window.
+
+    TG-ANNOUNCE-W1 — ``audience`` (None: today's cohort) picks the chats in SQL; a dry run then
+    also returns ``excluded``, the count per exclusion reason. ``entities`` go with every send.
     """
     body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()[:8]
     event_id = _compute_event_id(broadcast_type, body)
-    chat_ids = _list_non_blocked_chat_ids(db.path)
+    excluded: dict[str, int] | None = None
+    if audience is None:
+        chat_ids = _list_non_blocked_chat_ids(db.path)
+    else:
+        reasons = audience_reasons(db.path, audience)
+        chat_ids = [chat_id for chat_id, reason in reasons if reason == AUDIENCE_PICK]
+        counts = audience_breakdown(reasons)
+        excluded = {reason: counts[reason] for reason in EXCLUSION_REASONS}
 
     if dry_run:
         log.info(
@@ -238,12 +332,15 @@ async def send_broadcast_async(
             len(chat_ids),
             event_id,
         )
-        return {
+        preview: dict[str, Any] = {
             "status": "dry_run",
             "would_send": len(chat_ids),
-            "would_skip_blocked": 0,
+            "would_skip_blocked": 0 if excluded is None else excluded["blocked"],
             "event_id": event_id,
         }
+        if excluded is not None:
+            preview["excluded"] = excluded
+        return preview
 
     # Real fire — idempotency gate.
     if _event_already_fired(db.path, event_id):
@@ -264,7 +361,7 @@ async def send_broadcast_async(
     failed_count = 0
     for chat_id in chat_ids:
         ok, reason = await _send_with_retry(
-            bot, chat_id, body, db=db, reply_markup=reply_markup
+            bot, chat_id, body, db=db, reply_markup=reply_markup, entities=entities
         )
         if ok:
             sent_count += 1
@@ -342,6 +439,9 @@ def sendBroadcast(
     dry_run: bool = False,
     db_path: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
+    *,
+    audience: Audience | None = None,
+    entities: Sequence[MessageEntity] | None = None,
 ) -> dict[str, Any]:
     """Sync wrapper around send_broadcast_async — entry for CLI / cron scripts.
 
@@ -364,6 +464,8 @@ def sendBroadcast(
                 broadcast_type=broadcast_type,
                 dry_run=True,
                 reply_markup=reply_markup,
+                audience=audience,
+                entities=entities,
             )
         )
 
@@ -389,6 +491,8 @@ def sendBroadcast(
             broadcast_type=broadcast_type,
             dry_run=False,
             reply_markup=reply_markup,
+            audience=audience,
+            entities=entities,
         )
     )
 
