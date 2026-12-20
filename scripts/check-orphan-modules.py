@@ -97,6 +97,12 @@ DECLARED_ENTRYPOINTS: dict[str, str] = {
         "read-only reader of `chat_member_events`, which `chat_member.py` writes; writer and "
         "reader ship in the same wave (TG-BLOCK-MOMENTS-W1)"
     ),
+    "check_read": (
+        "`owed-read-tg-check-60d.py` and `owed-read-tg-check-first-answer.py` (signal-MCP repo, "
+        "run on signal-1 by the owed-read runner, root cron `27 * * * *`) run "
+        "`python -B -m algovault_bot.check_read` as algovault-bot — the read-only counter of the "
+        "pre-registered 60-day `/check` read (arc ARC-TG-CHECK T4, TG-CHECK-READ-W1)"
+    ),
 }
 
 TOKEN = "ORPHAN_MODULES_VERDICT="
