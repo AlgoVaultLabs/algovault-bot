@@ -35,6 +35,11 @@ from .quota import count_walled_now
 
 log = logging.getLogger("algovault_bot.digest")
 
+#: The `alerts_fired.source` values the 📈 Calls line counts (C = watch + scanwatch + scan).
+#: `calls_24h` and `calls_paid_linked` both read THIS set, so free = total − paid is never
+#: skewed by a source only one of them counts (TG-CHECK-W1: a `/check` answer is in neither).
+CALL_SOURCES: Final[tuple[str, ...]] = ("watch", "scanwatch", "scan")
+
 
 #: OPS-DEPLOY-PROVENANCE-AND-VERDICT-CLASS-W1 CH3c — where host-deploy.sh stamps the deployed
 #: commit. The bot is the WEAKER of the two deploy paths (manual, no GHA), so its provenance is
@@ -282,15 +287,17 @@ def compute_digest_metrics(db: Database) -> DigestMetrics:
         calls_watch = src_counts.get("watch", 0)
         calls_scanwatch = src_counts.get("scanwatch", 0)
         calls_scan = src_counts.get("scan", 0)
-        calls_24h = calls_watch + calls_scanwatch + calls_scan
+        calls_24h = sum(src_counts.get(src, 0) for src in CALL_SOURCES)
 
-        # Same window + same predicate as the per-source counts above, split by the owner's
-        # tier. `linked_tier IS NOT NULL` is the paid predicate: quota.PAID_TIERS is the SoT
-        # for which tiers bypass, and every value that column holds is in it.
+        # Same window, same predicate AND the same source set as calls_24h above, split by the
+        # owner's tier. `linked_tier IS NOT NULL` is the paid predicate: quota.PAID_TIERS is the
+        # SoT for which tiers bypass, and every value that column holds is in it.
         cur.execute(
             "SELECT COUNT(*) FROM alerts_fired a JOIN subscribers s ON s.chat_id = a.chat_id "
             "WHERE a.kind='call' AND a.fired_at >= datetime('now', '-1 day') "
-            "AND s.linked_tier IS NOT NULL"
+            f"AND a.source IN ({', '.join('?' for _ in CALL_SOURCES)}) "
+            "AND s.linked_tier IS NOT NULL",
+            CALL_SOURCES,
         )
         calls_paid_linked = int(cur.fetchone()[0])
 

@@ -48,6 +48,29 @@ def test_compute_metrics_numbers(tmp_db: Database) -> None:
     assert m.quota_notices_24h == 2
 
 
+def _paid(db: Database, chat_id: int) -> None:
+    with db._cursor() as cur:
+        cur.execute("UPDATE subscribers SET linked_tier='starter' WHERE chat_id=?", (chat_id,))
+
+
+def test_a_paid_check_row_leaves_the_free_paid_split_unchanged(tmp_db: Database) -> None:
+    """TG-CHECK-W1 review 1, F4: `calls_24h` and `calls_paid_linked` read ONE source set, so a
+    `check` row (or any source outside it) is in neither, and free = total − paid stays honest."""
+    _seed(tmp_db)
+    _paid(tmp_db, 1)  # chat 1 owns the 2 watch + 1 scanwatch calls
+    before = digest.compute_digest_metrics(tmp_db)
+    assert (before.calls_24h, before.calls_paid_linked) == (3, 3)
+    tmp_db.record_alert_fired(1, "call", "check")
+    tmp_db.record_alert_fired(1, "call", "check")
+    after = digest.compute_digest_metrics(tmp_db)
+    assert (after.calls_24h, after.calls_paid_linked) == (3, 3)
+    assert after.calls_paid_linked <= after.calls_24h
+
+
+def test_both_counts_read_the_one_source_set() -> None:
+    assert digest.CALL_SOURCES == ("watch", "scanwatch", "scan")
+
+
 def test_single_derivation_row_equals_rendered(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
