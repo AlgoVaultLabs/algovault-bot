@@ -160,6 +160,17 @@ class DigestMetrics:
     #: movement figure, not a subset total: a user who tapped 20 days ago and again today counts
     #: here and in the 30d figure, which is correct, because both answer "is this live demand".
     stars_interest_users_24h: int = 0
+    # TG-BLOCK-MOMENTS-W1 — the blocks and unblocks TELEGRAM REPORTED in the trailing day, read
+    # from `chat_member_events` through `db.summarize_chat_member_events` (the one derivation
+    # `block_audit` reads too). A different series from `blocked` above, which counts chats a later
+    # send FOUND blocked: the two are never summed or compared in one line. Defaulted and last for
+    # the reason the fields above give, and NOT bridged to `bot_daily_metrics` (same ruling).
+    moments_blocked_24h: int = 0
+    moments_unblocked_24h: int = 0
+    #: Of the reported blocks: chats that had never set an alert before the moment.
+    moments_never_configured_24h: int = 0
+    #: Of the reported blocks: a delivery to that chat in the 24 h before the moment.
+    moments_delivery_before_24h: int = 0
 
 
 # ── GROWTH-TG-STARS-DEMAND-PROBE-W1 R4: the demand probe's readout ───────────────────────────
@@ -342,6 +353,8 @@ def compute_digest_metrics(db: Database) -> DigestMetrics:
     followup_3d_sent, followup_3d_sup = db.count_notices(WALL_FOLLOWUPS[0][1], since_iso)
     followup_7d_sent, followup_7d_sup = db.count_notices(WALL_FOLLOWUPS[1][1], since_iso)
     followups_enabled = _wall_followups_enabled()
+    # TG-BLOCK-MOMENTS-W1 — from the snapshot's one clock read, like the Stars windows.
+    moments = db.chat_member_summary((now - timedelta(days=1)).isoformat())
 
     return DigestMetrics(
         metric_date=now.strftime("%Y-%m-%d"),
@@ -365,6 +378,10 @@ def compute_digest_metrics(db: Database) -> DigestMetrics:
         stars_interest_users_30d=stars_interest_users_30d,
         stars_interest_taps_30d=stars_interest_taps_30d,
         stars_interest_users_24h=stars_interest_users_24h,
+        moments_blocked_24h=moments.blocked,
+        moments_unblocked_24h=moments.unblocked,
+        moments_never_configured_24h=moments.never_configured,
+        moments_delivery_before_24h=moments.delivery_24h_before,
         walled_now=walled_now,
         walled_silent=walled_silent,
         walled_paid=walled_paid,
@@ -389,6 +406,14 @@ def _format_digest(m: DigestMetrics) -> str:
     ]
     if m.blocked > 0:
         lines.append(f"🚫 Blocked the bot: {m.blocked}")
+    # TG-BLOCK-MOMENTS-W1 — always rendered, zeros too: a dark record and a quiet day must differ
+    # from a missing line. Its own line, never folded into 🚫 (detection) above.
+    lines.append(
+        f"🚪 Blocks Telegram reported (24h): {m.moments_blocked_24h}"
+        f" · unblocks {m.moments_unblocked_24h}"
+        f" · never set an alert {m.moments_never_configured_24h}"
+        f" · delivery in the 24h before {m.moments_delivery_before_24h}"
+    )
     lines.extend([
         "",
         f"📝 Watchlist entries: {m.watch_total}",

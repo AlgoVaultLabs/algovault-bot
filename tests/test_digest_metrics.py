@@ -4,7 +4,9 @@ bot's own digest renders) + the fail-soft/redaction contract on the write path.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -209,3 +211,132 @@ def test_the_bridge_carries_none_when_there_is_no_provenance(tmp_db: Database) -
     _sql, params = digest._bot_metrics_upsert(m)
     # None -> SQL NULL. Never "" and never "unknown": the canary distinguishes them.
     assert None in params
+
+
+# ── TG-BLOCK-MOMENTS-W1 CH2 — the moments Telegram reported, one operator line ──────────────
+
+def _fixed_metrics(blocked: int, **moments: int) -> digest.DigestMetrics:
+    return digest.DigestMetrics(
+        metric_date="2026-12-20", total_subs=165, new_subs_24h=3, blocked=blocked, regime_24h=4,
+        calls_watch=7, calls_scanwatch=11, calls_scan=2, calls_24h=20, watch_total=48,
+        quota_notices_24h=5, walled_now=9, walled_silent=1, walled_paid=0, calls_paid_linked=6,
+        plan_units_debited=12, outbox_pending=0, unmetered_24h=0, linked_by_state={},
+        deployed_sha=None, generated_at="2026-12-20T03:00:00+00:00",
+        quota_notices_monthly_24h=4, quota_notices_daily_24h=1,
+        wall_followup_3d_24h=2, wall_followup_7d_24h=1, wall_followup_superseded_24h=0,
+        wall_followups_enabled=True, stars_interest_users_30d=3, stars_interest_taps_30d=5,
+        stars_interest_users_24h=1, **moments,
+    )
+
+
+#: `_format_digest` of `_fixed_metrics` at BASE 3b28f1e (before this wave), captured verbatim.
+#: Every line but the new one must stay byte-equal to these.
+_BASE_RENDER = {
+    104: (
+        "🤖 Algovault-Telegram-bot — Daily Digest (2026-12-20 03:00 UTC)\n\n"
+        "👥 Total Subscribers: 165\n👥 New Subscribers last 24h: 3\n🚫 Blocked the bot: 104\n\n"
+        "📝 Watchlist entries: 48\n\nLast 24h Alerts:\n  📊 Regime: 4\n"
+        "  📈 Calls: 20  (👁 Watch 7 · 🔭 Scanwatch 11 · 🔎 Scan 2)\n"
+        "  🔒 Quota-exhausted notices: 5  (🗓 Monthly 4 · ⏰ Daily 1)\n"
+        "  🔁 Wall follow-ups 24h: d3 2 · d7 1 (superseded 0) · flag ON\n"
+        "  💳 Plan debits 24h: 12  (⏳ 0 queued)\n  🩸 Unmetered 24h: 0\n"
+        "  🚧 Walled now: 9  (notified 8 · silent 1)\n\n"
+        "⭐ Stars interest: 3 users · 5 taps (24h: +1)\n"
+    ),
+    0: (
+        "🤖 Algovault-Telegram-bot — Daily Digest (2026-12-20 03:00 UTC)\n\n"
+        "👥 Total Subscribers: 165\n👥 New Subscribers last 24h: 3\n\n"
+        "📝 Watchlist entries: 48\n\nLast 24h Alerts:\n  📊 Regime: 4\n"
+        "  📈 Calls: 20  (👁 Watch 7 · 🔭 Scanwatch 11 · 🔎 Scan 2)\n"
+        "  🔒 Quota-exhausted notices: 5  (🗓 Monthly 4 · ⏰ Daily 1)\n"
+        "  🔁 Wall follow-ups 24h: d3 2 · d7 1 (superseded 0) · flag ON\n"
+        "  💳 Plan debits 24h: 12  (⏳ 0 queued)\n  🩸 Unmetered 24h: 0\n"
+        "  🚧 Walled now: 9  (notified 8 · silent 1)\n\n"
+        "⭐ Stars interest: 3 users · 5 taps (24h: +1)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("blocked", [104, 0], ids=["blocked-line-shown", "blocked-line-absent"])
+@pytest.mark.parametrize(
+    "moments,expected",
+    [
+        ({}, "🚪 Blocks Telegram reported (24h): 0 · unblocks 0 · never set an alert 0"
+             " · delivery in the 24h before 0"),
+        (
+            {"moments_blocked_24h": 3, "moments_unblocked_24h": 1,
+             "moments_never_configured_24h": 2, "moments_delivery_before_24h": 1},
+            "🚪 Blocks Telegram reported (24h): 3 · unblocks 1 · never set an alert 2"
+            " · delivery in the 24h before 1",
+        ),
+    ],
+    ids=["zeros", "counts"],
+)
+def test_block_moments_line_is_pinned_and_every_other_line_is_byte_equal(
+    blocked: int, moments: dict[str, int], expected: str
+) -> None:
+    lines = digest._format_digest(_fixed_metrics(blocked, **moments)).split("\n")
+    # right after the blocked line's slot: line 4 is New Subscribers, line 5 the 🚫 line if shown
+    slot = 5 if blocked > 0 else 4
+    assert lines[slot] == expected
+    del lines[slot]
+    assert "\n".join(lines) == _BASE_RENDER[blocked]
+
+
+def _bot_form(delta: timedelta) -> str:
+    return (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _moment(db: Database, update_id: int, event: str, ago: timedelta, **ctx: object) -> None:
+    row: dict[str, object] = {
+        "last_delivery_kind": None, "last_delivery_at": None, "hours_since_start": None,
+        "ever_configured": 0, "ever_walled": 0, "lifetime_delivered": 0,
+    }
+    row.update(ctx)
+    db.record_chat_member_event(
+        update_id=update_id, chat_id=100 + update_id, event=event,
+        old_status="member" if event == "blocked" else "kicked",
+        new_status="kicked" if event == "blocked" else "member",
+        event_at=_bot_form(ago), **row,  # type: ignore[arg-type]
+    )
+
+
+def test_compute_metrics_reads_the_moments_of_the_last_24h(tmp_db: Database) -> None:
+    _seed(tmp_db)
+    h = timedelta(hours=1)
+    # in the window: a block with a delivery 2 h before and nothing configured …
+    _moment(tmp_db, 1, "blocked", 2 * h, last_delivery_kind="alert:call:scan",
+            last_delivery_at=_bot_form(4 * h))
+    # … a block by a chat that had set an alert, its last delivery 3 days before …
+    _moment(tmp_db, 2, "blocked", 5 * h, ever_configured=1, last_delivery_kind="alert:call:watch",
+            last_delivery_at=_bot_form(77 * h))
+    # … and an unblock
+    _moment(tmp_db, 3, "unblocked", 1 * h)
+    # outside the window: never counted
+    _moment(tmp_db, 4, "blocked", 25 * h)
+    m = digest.compute_digest_metrics(tmp_db)
+    assert (
+        m.moments_blocked_24h, m.moments_unblocked_24h,
+        m.moments_never_configured_24h, m.moments_delivery_before_24h,
+    ) == (2, 1, 1, 1)
+    # the detection count is its own series: never summed with the moments
+    assert m.blocked == 1
+    assert "🚪 Blocks Telegram reported (24h): 2 · unblocks 1 · never set an alert 1" \
+           " · delivery in the 24h before 1" in digest._format_digest(m)
+
+
+def test_the_moments_never_ride_the_bridge(tmp_db: Database) -> None:
+    _seed(tmp_db)
+    m = digest.compute_digest_metrics(tmp_db)
+    moved = dataclasses.replace(
+        m, moments_blocked_24h=9, moments_unblocked_24h=9,
+        moments_never_configured_24h=9, moments_delivery_before_24h=9,
+    )
+    assert digest._bot_metrics_upsert(moved) == digest._bot_metrics_upsert(m)
+
+
+def test_a_db_without_the_table_renders_zeros(tmp_db: Database) -> None:
+    with tmp_db._cursor() as cur:
+        cur.execute("DROP TABLE chat_member_events")
+    m = digest.compute_digest_metrics(tmp_db)
+    assert "🚪 Blocks Telegram reported (24h): 0 · unblocks 0" in digest._format_digest(m)

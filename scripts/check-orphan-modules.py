@@ -91,6 +91,12 @@ DECLARED_ENTRYPOINTS: dict[str, str] = {
         "ledger the cron engine writes; writer and reader ship in the same commit "
         "(OPS-CLOSEDBAR-DISPATCH-OFFSET-INCIDENT-W2)"
     ),
+    "block_audit": (
+        "`owed-read-tg-block-moment-first.py` (signal-MCP repo, run on signal-1 by the owed-read "
+        "runner, root cron `27 * * * *`) runs `python -B -m algovault_bot.block_audit` — the "
+        "read-only reader of `chat_member_events`, which `chat_member.py` writes; writer and "
+        "reader ship in the same wave (TG-BLOCK-MOMENTS-W1)"
+    ),
 }
 
 TOKEN = "ORPHAN_MODULES_VERDICT="

@@ -541,6 +541,68 @@ CHAT_MEMBER_EVENTS_MIGRATIONS = (
     " ON chat_member_events(event, event_at)",
 )
 
+#: `hours_since_start` buckets over BLOCKED rows, disjoint: [<1 h), [1, 24 h), [24, 168 h),
+#: [≥ 168 h), and no subscriber row at the moment.
+HOURS_SINCE_START_BUCKETS: Final = ("lt_1h", "lt_24h", "lt_168h", "ge_168h", "null")
+
+
+class ChatMemberSummary(NamedTuple):
+    """Aggregates over `chat_member_events` rows with `event_at` at or after a bound.
+
+    THE one derivation the operator digest line and `block_audit` both read (TG-BLOCK-MOMENTS-W1),
+    so the two can never define "a delivery in the 24 h before" differently. Every field but
+    `unblocked` is over BLOCKED rows. Counts only — never an id."""
+
+    blocked: int
+    unblocked: int
+    never_configured: int
+    walled: int
+    delivery_24h_before: int
+    hours_since_start: dict[str, int]
+
+    @classmethod
+    def empty(cls) -> "ChatMemberSummary":
+        return cls(0, 0, 0, 0, 0, {k: 0 for k in HOURS_SINCE_START_BUCKETS})
+
+
+# `last_delivery_at` is bounded at or before `event_at` when the row is written, so "in the 24 h
+# before" needs only the lower bound. julianday() on both: the bound comes in either stamp form.
+_CHAT_MEMBER_SUMMARY_SQL: Final = (
+    "SELECT"
+    " COALESCE(SUM(event = 'blocked'), 0),"
+    " COALESCE(SUM(event = 'unblocked'), 0),"
+    " COALESCE(SUM(event = 'blocked' AND ever_configured = 0), 0),"
+    " COALESCE(SUM(event = 'blocked' AND ever_walled = 1), 0),"
+    " COALESCE(SUM(event = 'blocked' AND last_delivery_at IS NOT NULL"
+    "   AND julianday(event_at) - julianday(last_delivery_at) <= 1.0), 0),"
+    " COALESCE(SUM(event = 'blocked' AND hours_since_start < 1), 0),"
+    " COALESCE(SUM(event = 'blocked' AND hours_since_start >= 1 AND hours_since_start < 24), 0),"
+    " COALESCE(SUM(event = 'blocked' AND hours_since_start >= 24 AND hours_since_start < 168), 0),"
+    " COALESCE(SUM(event = 'blocked' AND hours_since_start >= 168), 0),"
+    " COALESCE(SUM(event = 'blocked' AND hours_since_start IS NULL), 0)"
+    " FROM chat_member_events WHERE julianday(event_at) >= julianday(?)"
+)
+
+
+def summarize_chat_member_events(
+    conn: sqlite3.Connection | sqlite3.Cursor, since: str
+) -> ChatMemberSummary:
+    """`ChatMemberSummary` for rows with `event_at` ≥ `since` (any SQLite time form).
+
+    Takes a bare connection so the read-only auditor can call it without `Database` (whose init
+    writes). Raises `sqlite3.OperationalError` when the table is absent — each caller decides
+    what an absent table means."""
+    row = conn.execute(_CHAT_MEMBER_SUMMARY_SQL, (since,)).fetchone()
+    n = [int(v) for v in tuple(row)]
+    return ChatMemberSummary(
+        blocked=n[0],
+        unblocked=n[1],
+        never_configured=n[2],
+        walled=n[3],
+        delivery_24h_before=n[4],
+        hours_since_start=dict(zip(HOURS_SINCE_START_BUCKETS, n[5:10])),
+    )
+
 class LadderWindowStamp(NamedTuple):
     """What `upsert_free_tier_ladder` stamped before it moved the mirror (GROWTH-TG-FREE-ALLOWANCE-W1).
 
@@ -2317,6 +2379,17 @@ class Database:
                 ),
             )
             return cur.rowcount == 1
+
+    def chat_member_summary(self, since_iso: str) -> ChatMemberSummary:
+        """`summarize_chat_member_events` for the operator digest. A DB without the table reads
+        as zeros, and the digest still renders the line — a dark record must stay visible."""
+        with self._cursor() as cur:
+            try:
+                return summarize_chat_member_events(cur, since_iso)
+            except sqlite3.OperationalError as e:
+                if "no such table" not in str(e).lower():
+                    raise
+                return ChatMemberSummary.empty()
 
     # ── BOT-DIGEST-LAST24H-W1: per-alert log for rolling-24h digest ──
 
