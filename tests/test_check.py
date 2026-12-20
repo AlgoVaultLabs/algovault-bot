@@ -874,6 +874,12 @@ PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None,
     ("BTC long 2k sl 95k", ("BTC", "long", 2000, None, None)),
     ("BTC long sl $95,000", ("BTC", "long", 1000, None, None)),
     ("BTC long stop = 2", ("BTC", "long", 1000, None, 2)),
+    # R2 ruling 18:23: each reader accepts only its own unit
+    ("ETH long sl 2.5k", ("ETH", "long", 1000, None, None)),     # a $2,500 level, not a 2.5% stop
+    ("BTC long sl 3x", ("BTC", "long", 1000, None, None)),
+    ("BTC long sl $2", ("BTC", "long", 1000, None, None)),
+    ("BTC long $5x", ("BTC", "long", 1000, None, None)),         # ignored, as in W1
+    ("long $5x", (None, "long", 1000, None, None)),               # and never a coin
 ]
 
 
@@ -1732,3 +1738,87 @@ def test_the_size_reader_reads_thousands_before_a_usd_suffix_as_the_line_always_
     the reader does too (G5: exactly as W1 reads it)."""
     for text in ("2.5kusd", "2.5kUSDT", "$2.5kusdc", "2.5k usd", "2.5k"):
         assert parse_value("size", text) == 2500, text
+
+
+
+# ── R2 ruling 18:23 — each reader accepts only its own unit ──────────────────────────────────────
+
+#: Each G2 form (plus a few more) and the units it carries, written out.
+FORM_UNITS: Final[dict[str, frozenset[str]]] = {
+    "2500": frozenset(), "2,500": frozenset(), "80": frozenset(),
+    "$2,500": frozenset({"$"}), "$95,000": frozenset({"$"}), "$2": frozenset({"$"}),
+    "2.5k": frozenset({"k"}), "2,5k": frozenset({"k"}), "95k": frozenset({"k"}),
+    "$2k": frozenset({"$", "k"}), "2500usd": frozenset({"usd"}), "2kusdt": frozenset({"k", "usd"}),
+    "2500 usd": frozenset({"usd"}),
+    "3x": frozenset({"x"}), "x3": frozenset({"x"}), "1,5x": frozenset({"x"}), "3 x": frozenset({"x"}),
+    "$5x": frozenset({"$", "x"}),
+    "1,5%": frozenset({"%"}), "1.5%": frozenset({"%"}), "1.5 %": frozenset({"%"}),
+}
+#: The units each reader refuses (the ruling, verbatim in sets).
+FOREIGN_UNITS: Final[dict[str, frozenset[str]]] = {
+    "stop": frozenset({"k", "$", "x", "usd"}),
+    "leverage": frozenset({"$", "k", "%", "usd"}),
+    "size": frozenset({"x", "%"}),
+}
+
+
+def test_grammar_property_3_covers_g2() -> None:
+    assert set(G2_FORMS) <= set(FORM_UNITS)
+
+
+@pytest.mark.parametrize("field", ["size", "leverage", "stop"])
+@pytest.mark.parametrize("form", sorted(FORM_UNITS))
+def test_grammar_property_3_a_foreign_unit_gives_none(field: str, form: str) -> None:
+    """A token carrying another reader's unit is None for this reader; its own units read."""
+    got = parse_value(field, form)  # type: ignore[arg-type]
+    if FORM_UNITS[form] & FOREIGN_UNITS[field]:
+        assert got is None, (field, form)
+        return
+    lo, hi = {"size": (0.01, check.SIZE_MAX_USD), "leverage": (check.LEVERAGE_MIN, check.LEVERAGE_MAX),
+              "stop": (check.STOP_MIN_PCT, check.STOP_MAX_PCT)}[field]
+    magnitude = FORM_MAGNITUDE[form]
+    assert got == (magnitude if lo <= magnitude <= hi else None), (field, form)
+
+
+#: What each form's number is, units applied (written out).
+FORM_MAGNITUDE: Final[dict[str, float]] = {
+    "2500": 2500, "2,500": 2500, "80": 80, "$2,500": 2500, "$95,000": 95000, "$2": 2,
+    "2.5k": 2500, "2,5k": 2500, "95k": 95000, "$2k": 2000, "2500usd": 2500, "2kusdt": 2000,
+    "2500 usd": 2500, "3x": 3, "x3": 3, "1,5x": 1.5, "3 x": 3, "$5x": 5,
+    "1,5%": 1.5, "1.5%": 1.5, "1.5 %": 1.5,
+}
+
+
+#: Copy v3 §7's approved prompt forms and what each read at 3a2113b — pinned byte for byte.
+APPROVED_PROMPT_FORMS: Final = [
+    *[("size", t, 2500) for t in ("2500", "2,500", "$2,500", "2.5k", "2500 usd", "2500 USD")],
+    *[("leverage", t, 3) for t in ("3", "3x", "3X", "x3", "3 x")],
+    *[("stop", t, 1.5) for t in ("1.5", "1.5%", "1,5", "stop 1.5", "sl 1.5", "SL 1.5 please")],
+]
+
+
+@pytest.mark.parametrize("field,text,want", APPROVED_PROMPT_FORMS)
+def test_every_approved_prompt_form_reads_as_before(field: str, text: str, want: float) -> None:
+    assert parse_value(field, text) == want  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("field,text", [
+    ("stop", "2.5k"), ("stop", "3x"), ("stop", "$2"), ("stop", "2500 usd"),
+    ("leverage", "$5"), ("leverage", "5%"), ("leverage", "2k"), ("leverage", "5 usd"),
+    ("size", "3x"), ("size", "5%"), ("size", "x3"),
+])
+def test_a_reply_in_another_readers_unit_is_none(field: str, text: str) -> None:
+    assert parse_value(field, text) is None  # type: ignore[arg-type]
+
+
+async def test_the_stop_prompt_asks_again_on_a_price_level(
+    bot: _Bot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4198, "/check ETH long")
+    await bot.tap(_last(bot, 4198), "Others", row=2)
+    asked = _last(bot, 4198)
+    await bot.reply(asked, "2.5k")
+    again = _last(bot, 4198)
+    assert again is not asked and again.text == "Fill Stop .. %"
+    assert len(tool.calls) == 1

@@ -280,36 +280,37 @@ def _coin_of(token: str) -> str | None:
     return t
 
 
+#: A unit typed as its own word, joined onto the number before it (`2500 usd`, `1.5 %`, `3 x`).
+_UNIT_WORDS: Final = frozenset({"usd", "usdt", "usdc", "$", "%", "k", "x"})
+#: A unit typed as its own word BEFORE the number (`x 3`, `$ 2500`).
+_UNIT_PREFIXES: Final = frozenset({"x", "$"})
+
+
 def _tokens(words: list[str]) -> list[str]:
-    """G1: whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`),
-    with `10 x` and `x 10` joined into one leverage token and `stop loss` / `take profit` into one
-    marker (`stop loss2` → `stop-loss2`)."""
+    """G1: whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`).
+    A unit typed as its own word joins its number (`2500 usd` → `2500usd`, `x 3` → `x3`,
+    `sl3 x` → `sl3x`), and `stop loss` / `take profit` join into one marker (`stop loss2` →
+    `stop-loss2`) — so the line and `parse_value` always see the same tokens."""
     out: list[str] = []
     for word in " ".join(words).split():
         out.extend([word] if _WHOLE_TOKEN.fullmatch(word.lower()) else
                    [p for p in word.split(",") if p])
     merged: list[str] = []
-    i = 0
-    while i < len(out):
-        cur = out[i]
-        nxt = out[i + 1] if i + 1 < len(out) else ""
-        if nxt.lower() == "x" and re.fullmatch(_NUM, cur):
-            merged.append(cur + "x")
-            i += 2
-            continue
-        if cur.lower() == "x" and re.fullmatch(_NUM, nxt):
-            merged.append("x" + nxt)
-            i += 2
-            continue
-        second = _TWO_WORD_MARKERS.get(cur.lower())
-        if second is not None and nxt.lower().startswith(second) and _MARKER_TOKEN.fullmatch(
-            f"{cur}-{nxt}".lower()
-        ):
-            merged.append(f"{cur}-{nxt}")
-            i += 2
-            continue
-        merged.append(cur)
-        i += 1
+    for token in out:
+        if merged:
+            prev = merged[-1]
+            if (token.lower() in _UNIT_WORDS or prev.lower() in _UNIT_PREFIXES) and (
+                _WHOLE_TOKEN.fullmatch((prev + token).lower())
+            ):
+                merged[-1] = prev + token
+                continue
+            second = _TWO_WORD_MARKERS.get(prev.lower())
+            if second is not None and token.lower().startswith(second) and _MARKER_TOKEN.fullmatch(
+                f"{prev}-{token}".lower()
+            ):
+                merged[-1] = f"{prev}-{token}"
+                continue
+        merged.append(token)
     return merged
 
 
@@ -394,7 +395,40 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
     )
 
 
-_VALUE_NUMBER: Final = re.compile(rf"(?P<n>{_NUM})\s*(?P<k>k(?:\b|(?=usd)))?")
+#: A number and the units typed on it: a `$` prefix, an `x` prefix or suffix, `k`, `%`, and a usd
+#: (or `$`) suffix. Any mix is matched, so a token carrying a foreign unit is SEEN and refused.
+_UNIT_TOKEN: Final = re.compile(
+    rf"^(?P<dollar>\$)?(?P<xpre>x)?(?P<n>{_NUM})(?P<k>k)?(?P<x>x)?(?P<pct>%)?"
+    rf"(?P<cur>\$|usd|usdt|usdc)?$"
+)
+#: The units each reader takes (TG-CHECK-W1-R2 ruling 2026-12-20T18:23): a value carrying any
+#: other is None for that reader — `2.5k` after `sl` is a $2,500 price level, never a 2.5% stop.
+READER_UNITS: Final[dict[Field, frozenset[str]]] = {
+    "size": frozenset({"$", "k", "usd"}),
+    "leverage": frozenset({"x"}),
+    "stop": frozenset({"%"}),
+}
+_EDGE_PUNCT: Final = "\"'()[]{}!?;:"
+
+
+def _first_value(text: str) -> tuple[str, frozenset[str]] | None:
+    """The first number in `text` and every unit typed on it (`_tokens` has already joined a unit
+    typed as its own word). Stray words and the stop prompt's own marker words (`stop 1.5`,
+    `sl 1.5`, `sl1.5`) are passed over."""
+    words = [w for w in (w.strip(_EDGE_PUNCT).rstrip(".") for w in text.split()) if w]
+    for token in _tokens(words):
+        low = token.lower()
+        if (marker := _MARKER_TOKEN.fullmatch(low)) is not None and marker.group("v"):
+            low = marker.group("v")
+        m = _UNIT_TOKEN.fullmatch(low)
+        if m is None:
+            continue
+        units = {unit for unit, group in (("$", "dollar"), ("x", "xpre"), ("k", "k"), ("x", "x"),
+                                          ("%", "pct")) if m.group(group)}
+        if m.group("cur"):
+            units.add("$" if m.group("cur") == "$" else "usd")
+        return m.group("n"), frozenset(units)
+    return None
 
 
 def parse_value(field: Field, text: str) -> float | None:
@@ -402,12 +436,16 @@ def parse_value(field: Field, text: str) -> float | None:
 
     size: `2500` `2,500` `$2,500` `2.5k` `2500 usd` · leverage: `3` `3x` `3X` `x3` `3 x` ·
     stop: `1.5` `1.5%` `1,5` `stop 1.5` `sl 1.5`. Case and stray words are ignored; the first
-    number is the value. A value outside what the tool accepts is None."""
-    m = _VALUE_NUMBER.search(text.lower())
-    if m is None:
+    number is the value. A value in another reader's unit (`READER_UNITS`) or outside what the
+    tool accepts is None. The line's grammar reads every value through this same function."""
+    got = _first_value(text)
+    if got is None:
         return None
-    value = _number(m.group("n"))
-    if value is not None and field == "size" and m.group("k"):
+    number, units = got
+    if units - READER_UNITS[field]:
+        return None
+    value = _number(number)
+    if value is not None and "k" in units:
         value *= 1000
     return _in_range(field, value)
 
