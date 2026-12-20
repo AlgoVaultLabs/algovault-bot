@@ -15,8 +15,9 @@ import logging
 import os
 import re
 import secrets
+import time
 from dataclasses import dataclass, field, replace
-from typing import Collection, Sequence
+from typing import Callable, Collection, Final, Sequence
 
 from telegram import (
     BotCommand,
@@ -24,6 +25,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    MessageEntity,
     Update,
 )
 from telegram.ext import (
@@ -35,6 +37,7 @@ from telegram.ext import (
     ContextTypes,
     MessageHandler,
     TypeHandler,
+    filters,
 )
 
 from datetime import datetime, timezone
@@ -1183,6 +1186,115 @@ def read_unwatch(
     return removes, remove_picker.WatchFilter(coin=coin, timeframe=timeframe, exchange=exchange)
 
 
+# ── TG-FORGIVING-W1 CH3 — slashless commands (rule 8) and the hint line (rule 9) ──────────────
+#
+# Private chats only. A line that starts with a command that takes words, then names at least one
+# coin, timeframe or count and no word the command does not know, runs as that `/` command — it
+# goes through the very handler the `/` command reaches (`call me later` runs nothing). Any other
+# private text that no prompt reply, sign-in, Others or wizard flow takes gets the approved hint
+# line, at most once per 10 minutes per chat (in-process).
+
+#: The commands a slashless line can run: each takes a coin, a timeframe or a count.
+SLASHLESS_COMMANDS: Final = frozenset({
+    "watch", "scan", "scanwatch", "regime", "call", "check", "funding", "unwatch", "unscanwatch",
+})
+_SATISFIES: Final[frozenset[grammar.Kind]] = frozenset({"coin", "timeframe", "count"})
+_CHECK_TIMEFRAME: Final = re.compile(r"^\d+[mhdw]$")
+HINT_INTERVAL_S: Final = 600.0
+#: Test seam: the clock the hint's 10-minute limit reads.
+_hint_clock: Callable[[], float] = time.monotonic
+#: chat → when it was last sent the hint line.
+_HINT_SENT: dict[int, float] = {}
+
+
+def _check_line_ok(words: Sequence[str], tracked: Collection[str]) -> bool:
+    """A slashless `check …` line: a tracked coin, and every other word one /check reads — a side,
+    a value or its marker, a timeframe, a filler word — so no word is unknown."""
+    has_coin = False
+    for token in grammar.tokens(list(words)):
+        low = token.lower()
+        if (low in grammar.FILLER or low in grammar.SIDE_WORDS or check._side_of(token, typos=True)
+                or grammar.VALUE_SHAPED.fullmatch(low) or grammar.MARKER_TOKEN.fullmatch(low)
+                or grammar.SEP_LED.fullmatch(low) or _CHECK_TIMEFRAME.fullmatch(low)):
+            continue
+        if grammar.coin_of(token) in tracked:
+            has_coin = True
+            continue
+        return False
+    return has_coin
+
+
+def read_slashless(
+    text: str, coins: Collection[str] | None, known: Collection[str] = ()
+) -> str | None:
+    """Rule 8: the `/` command a private slashless line means (`/watch eth 4h`), or None.
+
+    The first word names a command in SLASHLESS_COMMANDS (any case); the rest, read by that
+    command's own fields, gives at least one coin, timeframe or count and leaves no word unknown.
+    A coin counts only when the bot tracks it: on `coins` (the coin list), or — when the list
+    cannot be had — one of QUICK_COINS or `known` (the chat's watched coins)."""
+    words = text.split()
+    if not words:
+        return None
+    head = grammar.strip_edges(words[0]).lower()
+    if head not in SLASHLESS_COMMANDS:
+        return None
+    rest = words[1:]
+    tracked = frozenset(
+        c.upper() for c in (coins if coins is not None else (*grammar.QUICK_COINS, *known))
+    )
+    if head == "check":
+        ok = _check_line_ok(rest, tracked)
+    else:
+        got = grammar.read(grammar.COMMANDS[head], rest, coins=tracked, known=known)
+        ok = got.untracked is None and not got.unknown and bool(got.typed & _SATISFIES)
+    return " ".join((f"/{head}", *rest)) if ok else None
+
+
+#: The free-text handler's filter: a new private text message that is not a `/` command.
+FREE_TEXT: Final = (
+    filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE
+)
+
+
+def _hint_due(chat_id: int) -> bool:
+    """At most one hint line per chat per HINT_INTERVAL_S; records the one it allows."""
+    now = _hint_clock()
+    last = _HINT_SENT.get(chat_id)
+    if last is not None and now - last < HINT_INTERVAL_S:
+        return False
+    _HINT_SENT[chat_id] = now
+    return True
+
+
+def _utf16(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def hint_entities() -> list[MessageEntity]:
+    """The hint line's entities: its three examples as code, /help as a command (UTF-16 offsets,
+    as Telegram counts them)."""
+    text = messages.FREE_TEXT_HINT
+    spans = [(MessageEntity.CODE, part) for part in messages.FREE_TEXT_HINT_CODE]
+    spans.append((MessageEntity.BOT_COMMAND, messages.FREE_TEXT_HINT_COMMAND))
+    return [
+        MessageEntity(type=kind, offset=_utf16(text[:text.index(part)]), length=_utf16(part))
+        for kind, part in spans
+    ]
+
+
+def as_command_message(message: Message, command: str) -> Message:
+    """The same message, as the `/` command it was read as — what a CommandHandler expects."""
+    head = command.split(" ", 1)[0]
+    out = Message(
+        message_id=message.message_id, date=message.date, chat=message.chat,
+        from_user=message.from_user, text=command,
+        entities=(MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=len(head)),),
+    )
+    out.set_bot(message.get_bot())
+    return out
+
+
 def notifications_choice(args: Sequence[str]) -> bool | None:
     """/notifications: True = opt out (off / stop / mute), False = opt in (on / start / resume),
     None = neither (the usage card). TG-FORGIVING-W1: the word may stand anywhere in the line."""
@@ -2132,7 +2244,35 @@ def register_handlers(app: Application, db: Database) -> None:
         await check.on_text(db, update.effective_chat.id, ctx.bot, update.message)
 
     async def _check_forget(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        # TG-FORGIVING-W1 rule 8 — decided here, ONCE per message, before any other group sees
+        # it: a private slashless line read as a command clears a waiting /check prompt like a `/`
+        # command, is never a prompt's answer, and the free-text handler runs it.
+        message = update.message
+        text = (message.text or "") if message is not None else ""
+        if (message is not None and check.is_private(message.chat) and text
+                and not text.startswith("/")
+                and grammar.strip_edges(text.split()[0]).lower() in SLASHLESS_COMMANDS):
+            coins = await asyncio.to_thread(_coin_list)
+            command = read_slashless(text, coins, check.watched_coins(db, message.chat.id))
+            if command is not None:
+                check.mark_slashless(message, command)
         check.forget_on_update(update)
+
+    async def _free_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """TG-FORGIVING-W1 — the private text no prompt reply, sign-in, Others or wizard took
+        (this handler is the LAST of group 0). Rule 8: a line read as a command runs through the
+        same handler its `/` form reaches. Rule 9: anything else gets the hint line, rate-limited."""
+        message = update.message
+        if message is None or not message.text:
+            return
+        command = check.slashless_command(message)
+        if command is not None:
+            await ctx.application.process_update(
+                Update(update_id=update.update_id, message=as_command_message(message, command))
+            )
+            return
+        if _hint_due(message.chat.id):
+            await message.reply_text(messages.FREE_TEXT_HINT, entities=hint_entities())
 
     async def _funding(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
@@ -2478,6 +2618,9 @@ def register_handlers(app: Application, db: Database) -> None:
     app.add_handler(
         CallbackQueryHandler(_on_adoption_scanwatch_callback, pattern=adoption.SCANWATCH_CB_PATTERN)
     )
+    # TG-FORGIVING-W1 (rules 8, 9) — LAST in group 0, so it gets only the private text that the
+    # /check prompt reply, sign-in (group -1) and the wizards' typed-ticker states left untaken.
+    app.add_handler(MessageHandler(FREE_TEXT, _free_text))
 
 
 # Re-export the constants kept (for now) so existing tests/import paths still work.

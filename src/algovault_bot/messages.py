@@ -637,6 +637,17 @@ def removal_cancelled_message() -> str:
     return "Cancelled — nothing removed."
 
 
+# TG-FORGIVING-W1 rule 9 — the one line a private text gets when nothing takes it (copy T5,
+# verbatim). Its three examples are sent as code entities (a tap copies, never runs a bare
+# command); /help stays a command.
+FREE_TEXT_HINT: Final = (
+    "🤔 Not sure what you mean. Try /check BTC long, /call ETH 4h or /watch SOL 1h — "
+    "/help lists them all."
+)
+FREE_TEXT_HINT_CODE: Final = ("/check BTC long", "/call ETH 4h", "/watch SOL 1h")
+FREE_TEXT_HINT_COMMAND: Final = "/help"
+
+
 # The watch wizard's two prompts (TG-BUTTON-UX-W1). TG-FORGIVING-W1 (rule 5): a typed /watch
 # missing its coin or its timeframe gets the same prompt and grid instead of a format wall.
 WATCH_COIN_PROMPT = "📈 Watch a coin or TradFi asset — tap one, or 🔤 type any ticker:"

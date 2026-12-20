@@ -778,6 +778,10 @@ _PENDING: _Bounded[tuple[int, int], _Pending] = _Bounded()
 _LATEST: _Bounded[int, int] = _Bounded()
 #: (chat, answer message) while its check runs: a second tap on it starts nothing (ruling #2).
 _RUNNING: set[tuple[int, int]] = set()
+#: TG-FORGIVING-W1 rule 8: (chat, message) → the `/` command a private slashless line means. The
+#: handlers' FORGET_GROUP callback decides it ONCE per message (`mark_slashless`); this module's
+#: forget and prompt-reply filter, and the free-text handler, all read that one decision.
+_SLASHLESS: _Bounded[tuple[int, int], str] = _Bounded(256)
 #: The handler group that forgets a chat's waiting prompt on a command or another flow's button.
 #: A group of its own, ahead of every other (PTB runs at most one handler per group, so sharing
 #: one — `chat_member.HANDLER_GROUP` is -2 — would rest on registration order). Never stops an
@@ -811,6 +815,7 @@ def reset_state() -> None:
     _RUNNING.clear()
     _IN_FLIGHT.clear()
     _UNMETERED.clear()
+    _SLASHLESS.clear()
 
 
 def _may_call(chat_id: int) -> bool:
@@ -862,12 +867,38 @@ def _is_prompt(message: Any) -> bool:
     )
 
 
+def _message_key(message: Any) -> tuple[int, int] | None:
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    message_id = getattr(message, "message_id", None)
+    return (chat_id, message_id) if isinstance(chat_id, int) and isinstance(message_id, int) else None
+
+
+def mark_slashless(message: Any, command: str) -> None:
+    """TG-FORGIVING-W1 rule 8: this private line means `command` (`/watch eth 4h`)."""
+    if (key := _message_key(message)) is not None:
+        _SLASHLESS.put(key, command)
+
+
+def slashless_command(message: Any) -> str | None:
+    """The `/` command this private slashless line was read as (rule 8), or None."""
+    key = _message_key(message)
+    return None if key is None else _SLASHLESS.get(key)
+
+
+def is_command(message: Any) -> bool:
+    """A `/` command, or a line read as one (rule 8): it clears a waiting prompt and is never a
+    prompt's answer."""
+    text = getattr(message, "text", None) or ""
+    return text.startswith("/") or (bool(text) and slashless_command(message) is not None)
+
+
 def takes_text(message: Any) -> bool:
     """Whether `/check` answers this private-chat text: it replies to one of the three prompts, or
-    the chat has a prompt waiting. A command never is (it clears the prompt instead)."""
+    the chat has a prompt waiting. A command never is (it clears the prompt instead) — and nor is a
+    line read as one (TG-FORGIVING-W1 rule 8)."""
     text = getattr(message, "text", None) or ""
     chat = getattr(message, "chat", None)
-    if not text or text.startswith("/") or not is_private(chat):
+    if not text or is_command(message) or not is_private(chat):
         return False
     if _is_prompt(getattr(message, "reply_to_message", None)):
         return True
@@ -875,8 +906,9 @@ def takes_text(message: Any) -> bool:
 
 
 def forget_on_update(update: Any) -> None:
-    """FORGET_GROUP's callback: a command, or a tap on another flow's button, clears the chat's
-    waiting prompt — so a wizard's typed ticker is never read as a size."""
+    """FORGET_GROUP's callback: a command (or a line read as one, TG-FORGIVING-W1 rule 8), or a
+    tap on another flow's button, clears the chat's waiting prompt — so a wizard's typed ticker is
+    never read as a size."""
     chat = getattr(update, "effective_chat", None)
     chat_id = getattr(chat, "id", None)
     if not isinstance(chat_id, int):
@@ -887,7 +919,7 @@ def forget_on_update(update: Any) -> None:
             _forget(chat_id)
         return
     message = getattr(update, "message", None)
-    if (getattr(message, "text", None) or "").startswith("/"):
+    if is_command(message):
         _forget(chat_id)
 
 
