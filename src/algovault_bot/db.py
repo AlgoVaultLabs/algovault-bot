@@ -541,6 +541,20 @@ CHAT_MEMBER_EVENTS_MIGRATIONS = (
     " ON chat_member_events(event, event_at)",
 )
 
+# TG-STOP-PAUSE-W1 CH1 — `/stop` PAUSES EVERY MESSAGE THE BOT SENDS ON ITS OWN.
+#
+# `paused_at` is the moment the chat sent `/stop`; NULL means not paused. Its one reader that
+# DECIDES is `outbound.py`, the seam every push leaves through: a paused chat's push is refused
+# there (returns False, logs, never raises), so no lane can forget it. `/start` and the Resume
+# button clear it. Watches, scan watches and every other column are untouched by a pause —
+# "your watches are kept" is a property of this column being the only thing `/stop` writes.
+#
+# One nullable column, additive and LAST; old code ignores it. Down (recorded, never run by a
+# wave): revert the code. The column may stay — nothing older reads it.
+PAUSE_MIGRATIONS = (
+    "ALTER TABLE subscribers ADD COLUMN paused_at TIMESTAMP",
+)
+
 #: `hours_since_start` buckets over BLOCKED rows, disjoint: [<1 h), [1, 24 h), [24, 168 h),
 #: [≥ 168 h), and no subscriber row at the moment.
 HOURS_SINCE_START_BUCKETS: Final = ("lt_1h", "lt_24h", "lt_168h", "ge_168h", "null")
@@ -1101,8 +1115,11 @@ class Database:
                 # Follows QUOTA_PARITY_MIGRATIONS, which creates the table. Additive.
                 *LEAD_INTERVAL_MIGRATIONS,
                 # TG-BLOCK-MOMENTS-W1 (2026-12-20): the moment Telegram reports a block or an
-                # unblock. A new table; touches nothing above. Additive, LAST.
+                # unblock. A new table; touches nothing above. Additive.
                 *CHAT_MEMBER_EVENTS_MIGRATIONS,
+                # TG-STOP-PAUSE-W1 (2026-12-20): `/stop`'s pause, read by `outbound.py`.
+                # One nullable column; touches nothing above. Additive, LAST.
+                *PAUSE_MIGRATIONS,
             ):
                 try:
                     cur.execute(stmt)
@@ -1343,12 +1360,17 @@ class Database:
         """Return chat_ids of REACHABLE subscribers (not bot-blocked) who have
         ZERO watchlist + ZERO scan_watch rows AND have never been sent the
         first-watch onboarding nudge. This is the batch-sweep target segment.
+
+        TG-STOP-PAUSE-W1 — a paused chat leaves the segment where a blocked one already does
+        (`outbound` would refuse its send anyway); its nudge stays unsent, so a resumed chat
+        that still has nothing set up is still in the segment.
         """
         with self._cursor() as cur:
             cur.execute(
                 """
                 SELECT s.chat_id FROM subscribers s
                 WHERE s.bot_blocked_at IS NULL
+                  AND s.paused_at IS NULL
                   AND s.first_watch_nudge_sent_at IS NULL
                   AND s.chat_id NOT IN (SELECT chat_id FROM watchlists)
                   AND s.chat_id NOT IN (SELECT chat_id FROM scan_watches)
@@ -2339,6 +2361,47 @@ class Database:
         """Count subscribers who HAVE blocked the bot (zombies)."""
         with self._cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM subscribers WHERE bot_blocked_at IS NOT NULL")
+            return int(cur.fetchone()[0])
+
+    # ── TG-STOP-PAUSE-W1: `/stop` pauses every bot-initiated message ──────────
+
+    def pause_chat(self, chat_id: int, now_iso: str) -> bool:
+        """Pause this chat. True if it was running and is now paused; False if it was already
+        paused or has no subscriber row (the caller upserts first). Writes `paused_at` only:
+        watches, scan watches and every other column stay exactly as they were."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE subscribers SET paused_at = ? WHERE chat_id = ? AND paused_at IS NULL",
+                (now_iso, chat_id),
+            )
+            return cur.rowcount > 0
+
+    def resume_chat(self, chat_id: int) -> bool:
+        """Clear this chat's pause. True if it was paused; False if it was not (a stale Resume
+        tap, a `/start` from a running chat). Nothing skipped while paused is queued anywhere,
+        so there is nothing to send here."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE subscribers SET paused_at = NULL "
+                "WHERE chat_id = ? AND paused_at IS NOT NULL",
+                (chat_id,),
+            )
+            return cur.rowcount > 0
+
+    def is_paused(self, chat_id: int) -> bool:
+        """Whether this chat asked not to be messaged. Raises on a read error: the ONE deciding
+        reader, `outbound.py`, turns that into a refusal rather than guessing."""
+        with self._cursor() as cur:
+            cur.execute("SELECT paused_at FROM subscribers WHERE chat_id = ?", (chat_id,))
+            row = cur.fetchone()
+            return row is not None and row[0] is not None
+
+    def count_paused_subscribers(self) -> int:
+        """Chats paused right now — the digest's `⏸️ Paused (/stop)` figure. A point-in-time
+        state, not a 24h window. A paused chat that later blocked the bot still counts: it is
+        still paused, and the two series are never combined."""
+        with self._cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM subscribers WHERE paused_at IS NOT NULL")
             return int(cur.fetchone()[0])
 
     # ── TG-BLOCK-MOMENTS-W1: the moment Telegram reports ──────────

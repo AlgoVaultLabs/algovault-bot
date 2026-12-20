@@ -31,7 +31,7 @@ from telegram.error import Forbidden, TelegramError
 
 from datetime import datetime, timezone
 
-from . import fetch_budget
+from . import fetch_budget, outbound
 from .alert_image import SeeAlsoCell, TradeCallView, render_trade_call_card
 from .capabilities import rank_label  # SCAN-RANKBY-W1: shared lens display label
 from .caption import compose_caption, format_verdict_caption_line
@@ -276,16 +276,20 @@ async def _push(
     `reply_markup` (GROWTH-TG-PLAN-PICKER-W1 R4) defaults to None, so every one of this
     function's pre-existing callers issues a BYTE-IDENTICAL `send_message` call — `None` is what
     python-telegram-bot already sends for an unset markup. Only the wall notice passes one.
+
+    TG-STOP-PAUSE-W1 — the send leaves through `outbound`, the one push seam: a paused chat's push
+    is refused there (False, no Telegram call), which every caller already treats as undelivered.
     """
     async with TELEGRAM_GLOBAL_SEMAPHORE:
         try:
-            await bot.send_message(
-                chat_id=chat_id,
+            return await outbound.push_message(
+                bot,
+                db,
+                chat_id,
                 text=text,
                 disable_web_page_preview=True,
                 reply_markup=reply_markup,
             )
-            return True
         except Forbidden as e:
             _handle_forbidden(db, chat_id, e)
             return False
@@ -310,16 +314,19 @@ async def _push_photo(
     ``reply_markup`` — V2 CH1 R3. The 75%/90% caption nudges used to paste a signup URL into the
     caption and rely on Telegram auto-linking it; they now ride the plan picker like every other
     money CTA. It DEFAULTS TO None, so every other caller is byte-identical.
+
+    TG-STOP-PAUSE-W1 — through `outbound`, the one push seam, exactly as `_push`.
     """
     async with TELEGRAM_GLOBAL_SEMAPHORE:
         try:
-            await bot.send_photo(
-                chat_id=chat_id,
+            return await outbound.push_photo(
+                bot,
+                db,
+                chat_id,
                 photo=photo_bytes,
                 caption=caption,
                 reply_markup=reply_markup,
             )
-            return True
         except Forbidden as e:
             _handle_forbidden(db, chat_id, e)
             return False
@@ -1036,6 +1043,12 @@ async def run_cycle(token: str, db_path: str, mcp_url: str | None, bypass_key: s
         # `refuse_and_notify` no-ops once the episode is announced, so the cost is one
         # message per user per 30-day window — not one per cycle.
         for cid in sorted(cid for cid, d in decisions.items() if not d.allowed):
+            # TG-STOP-PAUSE-W1 — a PAUSED walled chat is skipped here. Its notice is refused at the
+            # seam and so never stamped, and a walled owner's `calls` rows are skipped unstamped,
+            # so this loop would otherwise compose and refuse the same notice on EVERY tick.
+            # Skipping changes nothing sent or recorded; `outbound` still decides every push.
+            if outbound.is_paused(db, cid):
+                continue
             await refuse_and_notify(
                 db,
                 cid,

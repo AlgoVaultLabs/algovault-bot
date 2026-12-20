@@ -48,6 +48,7 @@ from typing import Any
 from telegram import Bot, InlineKeyboardMarkup
 from telegram.error import Forbidden, TelegramError
 
+from . import outbound
 from .db import DEFAULT_DB_PATH, Database
 from .log_setup import log_alert_event
 from .rate_limit import TELEGRAM_GLOBAL_SEMAPHORE
@@ -130,15 +131,20 @@ def _record_broadcast(
 
 
 def _list_non_blocked_chat_ids(db_path: str) -> list[int]:
-    """SELECT chat_id from subscribers WHERE bot_blocked_at IS NULL.
+    """SELECT chat_id from subscribers WHERE bot_blocked_at IS NULL AND paused_at IS NULL.
 
     Returns the cohort the broadcast iterates over. Empty list on fresh DB.
+
+    TG-STOP-PAUSE-W1 — a paused chat leaves the cohort where a blocked one already does, so a
+    dry run's ``would_send`` counts only chats a real fire can reach. ``outbound`` still refuses
+    a chat paused between this read and its send.
     """
     try:
         conn = sqlite3.connect(db_path, timeout=10.0)
         try:
             cur = conn.execute(
-                "SELECT chat_id FROM subscribers WHERE bot_blocked_at IS NULL"
+                "SELECT chat_id FROM subscribers "
+                "WHERE bot_blocked_at IS NULL AND paused_at IS NULL"
             )
             return [int(row[0]) for row in cur.fetchall()]
         finally:
@@ -161,18 +167,26 @@ async def _send_with_retry(
     ``reply_markup`` (TG-WATCH-ADOPTION-BROADCAST-W1) attaches an inline
     keyboard (the one-tap watch / scan CTAs); None keeps the legacy
     text-only behavior byte-for-byte.
+
+    TG-STOP-PAUSE-W1 — the send leaves through ``outbound``, the one push seam. A push it refuses
+    (a paused chat) short-circuits to (False, "refused"): no Telegram call, no retry, no backoff
+    and no blocked mark.
     """
     last_err: str = "unknown"
     for attempt in range(SEND_MAX_ATTEMPTS):
         try:
             async with TELEGRAM_GLOBAL_SEMAPHORE:
-                await bot.send_message(
-                    chat_id=chat_id,
+                sent = await outbound.push_message(
+                    bot,
+                    db,
+                    chat_id,
                     text=text,
                     disable_web_page_preview=True,
                     parse_mode=None,
                     reply_markup=reply_markup,
                 )
+            if not sent:
+                return False, "refused"
             return True, "sent"
         except Forbidden as e:
             # Subscriber blocked the bot — DO NOT retry; mark + skip.
@@ -254,7 +268,9 @@ async def send_broadcast_async(
         )
         if ok:
             sent_count += 1
-        elif reason == "blocked":
+        elif reason in ("blocked", "refused"):
+            # TG-STOP-PAUSE-W1: "refused" = paused after the cohort read; skipped by design,
+            # never a delivery failure.
             skipped_count += 1
         else:
             failed_count += 1

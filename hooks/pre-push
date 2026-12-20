@@ -131,4 +131,28 @@ case "$IDLIT_VERDICT" in
     echo "[pre-push] chat-id literal gate emitted no verdict (INDETERMINATE) — NOT blocking, but it verified nothing." >&2 ;;
 esac
 
+# TG-STOP-PAUSE-W1 — the push-seam gate. `/stop` is enforced in ONE place, `outbound.py`, and only
+# holds while every push goes through it; a send, copy or forward call (or a raw Bot API literal)
+# anywhere else in `src/` or `scripts/` is a route around a user's pause. Reads source, imports
+# nothing from it, needs no secret — a developer-checkout gate (plus CI), like the orphan gate.
+#
+# 🛑 SAME CONTRACT AS THE BLOCKS ABOVE: gates on the TOKEN, never `$?`; INDETERMINATE does not block
+# but is LOUD; `|| true` is LOAD-BEARING on BOTH captures under `set -euo pipefail`.
+echo "[pre-push] running push-seam gate…"
+OUTBOUND_PY="${ALGOVAULT_PY:-python3}"
+[ -x "$ROOT/.venv/bin/python" ] && OUTBOUND_PY="$ROOT/.venv/bin/python"
+OUTBOUND_OUT="$("$OUTBOUND_PY" "$ROOT/scripts/check-push-seam.py" 2>&1 || true)"
+OUTBOUND_VERDICT="$(printf '%s\n' "$OUTBOUND_OUT" | grep -oE '^PUSH_SEAM_VERDICT=[A-Z]+' | tail -1 || true)"
+case "$OUTBOUND_VERDICT" in
+  PUSH_SEAM_VERDICT=PASS)
+    echo "[pre-push] $OUTBOUND_VERDICT" ;;
+  PUSH_SEAM_VERDICT=FAIL)
+    printf '%s\n' "$OUTBOUND_OUT"
+    echo "[pre-push] $OUTBOUND_VERDICT — push refused." >&2
+    exit 1 ;;
+  *)
+    printf '%s\n' "$OUTBOUND_OUT" >&2
+    echo "[pre-push] push-seam gate emitted no verdict (INDETERMINATE) — NOT blocking, but it verified nothing." >&2 ;;
+esac
+
 echo "✓ pre-push checks passed"
