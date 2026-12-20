@@ -63,6 +63,36 @@ from telegram.ext import filters
 
 from . import asset_universe, messages
 from .alert_engine import call_tool_async
+# THE GRAMMAR's shared half (TG-FORGIVING-W1): one tokenizer, one value layer, one coin reader for
+# every command. The underscore names are /check's own spellings of them, kept so nothing here (or
+# in its tests) changed name when the code moved.
+from .grammar import (  # noqa: F401 — re-exported: SIZE_MAX_USD … COIN_MAX_LEN are /check's bounds
+    COIN_MAX_LEN,
+    FILLER as _FILLER,
+    LEVERAGE_MAX,
+    LEVERAGE_MIN,
+    LEVERAGE_SHAPED as _LEVERAGE_SHAPED,
+    LONG_WORDS as _LONG_WORDS,
+    MARKER_TOKEN as _MARKER_TOKEN,
+    QUICK_COINS,
+    READER_UNITS,
+    SEP_LED as _SEP_LED,
+    SHORT_WORDS as _SHORT_WORDS,
+    SIZE_MAX_USD,
+    STOP_MARKERS as _STOP_MARKERS,
+    STOP_MAX_PCT,
+    STOP_MIN_PCT,
+    TARGET_MARKERS as _TARGET_MARKERS,
+    VALUE_SHAPED as _VALUE_SHAPED,
+    Field,
+    coin_of as _coin_of,
+    in_range as _in_range,
+    number as _number,
+    pick_coin,
+    read_token as _read_token,
+    tokens as _tokens,
+    units_of as _units_of,
+)
 from .db import Database
 from .mcp_client import from_env
 from .notices import MoneyNotice
@@ -83,27 +113,16 @@ TIMEOUT_S: Final = 20.0
 #: Telegram's own name for a one-to-one chat with the bot. `/check` answers there only.
 PRIVATE_CHAT: Final = "private"
 
-# The tool's own bounds (signal `src/lib/tool-param-schema.ts` PRE_TRADE_CHECK_PARAM_DECL). A value
-# outside them is never sent: a typed one is ignored, an `Others` reply is asked for again.
-SIZE_MAX_USD: Final = 100_000_000
-LEVERAGE_MIN: Final = 1.0
-LEVERAGE_MAX: Final = 200.0
-STOP_MIN_PCT: Final = 0.01
-STOP_MAX_PCT: Final = 50.0
-COIN_MAX_LEN: Final = 20
-
 #: The answer's buttons (Mr.1's layout, copy v3). None is "No leverage".
 SIZE_PRESETS: Final[tuple[float, ...]] = (100, 1000, 10000)
 LEVERAGE_PRESETS: Final[tuple[float | None, ...]] = (None, 5, 10, 20)
 STOP_PRESETS: Final[tuple[float, ...]] = (1, 2, 5)
-#: `/check` alone: these, then up to `MAX_WATCHED_COINS` coins the chat watches.
-QUICK_COINS: Final[tuple[str, ...]] = ("BTC", "ETH", "SOL")
+#: `/check` alone: QUICK_COINS (`grammar`), then up to `MAX_WATCHED_COINS` coins the chat watches.
 MAX_WATCHED_COINS: Final = 3
 
 Side = Literal["long", "short"]
 Decision = Literal["GO", "CAUTION", "WAIT"]
 DECISIONS: Final[tuple[Decision, ...]] = ("GO", "CAUTION", "WAIT")
-Field = Literal["size", "leverage", "stop"]
 
 #: `CheckError.code` values minted here; any other code is the tool's own (e.g. `coin_not_listed`).
 ERR_TIMEOUT: Final = "timeout"
@@ -161,24 +180,17 @@ class Draft:
 
 
 # ── the forgiving line ───────────────────────────────────────────────────────────────────────
-
-_LONG_WORDS: Final = frozenset({"long", "buy", "bull", "bullish"})
-_SHORT_WORDS: Final = frozenset({"short", "sell", "bear", "bearish"})
-#: Words that are never a coin. Anything else unknown is ignored once a coin is found.
-_FILLER: Final = frozenset({
-    "a", "an", "and", "at", "check", "for", "i", "in", "lev", "leverage", "me", "my", "of", "on",
-    "order", "please", "pls", "perp", "perps", "position", "size", "the", "to", "trade", "usd",
-    "usdc", "usdt", "with", "x",
-})
-_NUM: Final = r"\d[\d,]*(?:\.\d+)?"
-# ── THE GRAMMAR (TG-CHECK-W1-R2, CH-G) — closed: every token is exactly one of these ────────────
-# G1 TOKENS: whitespace words, each stripped first of trailing `, ; . : ! ?` and closing brackets
-#    and of a leading opening bracket (the stripped word is kept: `2,5k,` → `2,5k`, `tp;` → `tp`);
-#    `stop loss` / `take profit` join into one token; a VALUE-SHAPED or marked token is never split
-#    on its comma. A unit typed as its own word joins its number only
-#    when every unit on the joined token belongs to ONE reader (`2500 usd`, `3 x`, `$ 2500`; never
-#    `$1000 x`). A spaced `x` between two numbers joins the one that reads as a valid leverage —
-#    the right one if both do — and the other keeps its own reading (`$1000 x 10` → $1,000, 10x).
+# THE GRAMMAR (TG-CHECK-W1-R2, CH-G). TG-FORGIVING-W1 moved G1 (the tokenizer), G2 (the value
+# shapes), the three value readers and G6's coin reader into `grammar.py`, where every command reads
+# through them; what stays here is only /check's: its sides, G3/G4 (a marker takes its value) and
+# G5 (an unmarked value goes to the size or the leverage reader).
+# G1 TOKENS: whitespace words, each stripped first of its edges (`grammar.strip_edges`: the end loses
+#    punctuation and symbols except `%` and `$`, the start opening brackets and quotes); `stop loss` /
+#    `take profit` join into one token; a VALUE-SHAPED or marked token is never split on its comma.
+#    A unit typed as its own word joins its number only when every unit on the joined token belongs
+#    to ONE reader (`2500 usd`, `3 x`, `$ 2500`; never `$1000 x`). A spaced `x` between two numbers
+#    joins the one that reads as a valid leverage — the right one if both do — and the other keeps
+#    its own reading (`$1000 x 10` → $1,000, 10x).
 # G2 VALUE-SHAPED: an optional `-`, an optional `$` or usd prefix, digits with `,`/`.`, then an
 #    optional `k`, `x`, `%` or usd suffix (`k` may precede the usd suffix), or an `x` prefix.
 #    Tickers (`1INCH`, `1000PEPE`, `SLP`, `XRP`) are not. Shaped counts whether or not a reader
@@ -195,57 +207,10 @@ _NUM: Final = r"\d[\d,]*(?:\.\d+)?"
 # G5 An unmarked VALUE-SHAPED token: an `x` form → parse_value("leverage"); a `%` form → ignored;
 #    anything else → parse_value("size"). The three readers are the only value parsers, and each
 #    accepts only its own units (`READER_UNITS`).
-# G6 Coin and side as before; a marker or a VALUE-SHAPED token is never a coin candidate.
-_CUR_PREFIX: Final = r"(?:\$|usdt|usdc|usd)"
-_VALUE_BODY: Final = (
-    rf"(?:-?(?:{_CUR_PREFIX}?{_NUM}(?:x|%|k?(?:\$|usd|usdt|usdc)?)|x{_NUM}))"
-)
-_VALUE_SHAPED: Final = re.compile(rf"^{_VALUE_BODY}$")
-_LEVERAGE_SHAPED: Final = re.compile(rf"^-?(?:{_CUR_PREFIX}?{_NUM}x|x{_NUM})$")
-_STOP_MARKERS: Final = ("stop-loss", "stop_loss", "stoploss", "stop", "s/l", "sl")
-_TARGET_MARKERS: Final = ("take-profit", "take_profit", "takeprofit", "target", "t/p", "tp")
-#: The two-word markers, joined by `_tokens` into their hyphenated form (`stop loss2` → `stop-loss2`).
-_TWO_WORD_MARKERS: Final[dict[str, str]] = {"stop": "loss", "take": "profit"}
-_SEP: Final = r"[:=]"
-_MARKER_TOKEN: Final = re.compile(
-    rf"^(?P<m>{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS))}){_SEP}?(?P<v>{_VALUE_BODY})?$"
-)
-#: A value led by `:`/`=` (`sl :2`): a marker may take it; unclaimed, it is ignored.
-_SEP_LED: Final = re.compile(rf"^{_SEP}(?P<v>{_VALUE_BODY})$")
-#: A token `_tokens` never splits on its comma: a value, or a value attached to a marker or to the
-#: second word of a two-word marker (`sl1,5%`, `loss2,5`), or led by `:`/`=`.
-_WHOLE_TOKEN: Final = re.compile(
-    rf"^(?:(?:{'|'.join(map(re.escape, _STOP_MARKERS + _TARGET_MARKERS + ('loss', 'profit')))})"
-    rf"{_SEP}?|{_SEP})?{_VALUE_BODY}$"
-)
+# G6 Coin and side as before; a marker or a VALUE-SHAPED token is never a coin candidate. The coin
+#    is picked by `grammar.pick_coin`: one on the coin list, then QUICK_COINS or the chat's watched
+#    coins, then the first.
 _TIMEFRAME_TOKEN: Final = re.compile(r"^\d+[mhdw]$")
-_COIN_TOKEN: Final = re.compile(r"^[A-Z0-9][A-Z0-9.\-]*$")
-_QUOTE_SUFFIX: Final = re.compile(r"[-/]?(?:USDT|USDC|USD|PERP)$")
-
-
-def _number(text: str) -> float | None:
-    """`2500` · `2,500` (thousands) · `1,5` (a decimal comma) · `1.5` → a float, else None."""
-    text = text.strip().rstrip(",")
-    if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", text):
-        text = text.replace(",", "")
-    elif re.fullmatch(r"\d+,\d+", text):
-        text = text.replace(",", ".")
-    elif not re.fullmatch(r"\d+(?:\.\d+)?", text):
-        return None
-    value = float(text)
-    return value if math.isfinite(value) else None
-
-
-def _in_range(field: Field, value: float | None) -> float | None:
-    """`value` rounded to cents / hundredths if the tool accepts it, else None."""
-    if value is None:
-        return None
-    value = round(value, 2)
-    if field == "size":
-        return value if 0 < value <= SIZE_MAX_USD else None
-    if field == "leverage":
-        return value if LEVERAGE_MIN <= value <= LEVERAGE_MAX else None
-    return value if STOP_MIN_PCT <= value <= STOP_MAX_PCT else None
 
 
 def _one_typo(word: str, target: str) -> bool:
@@ -281,98 +246,11 @@ def _side_of(token: str, *, typos: bool) -> Side | None:
     return None
 
 
-def _coin_of(token: str) -> str | None:
-    """A token that can be a ticker → the ticker (`$eth` → ETH, `BTCUSDT` → BTC), else None."""
-    t = token.strip().lstrip("$#").upper()
-    stripped = _QUOTE_SUFFIX.sub("", t)
-    if len(stripped) >= 2:
-        t = stripped
-    if not (1 <= len(t) <= COIN_MAX_LEN) or not _COIN_TOKEN.fullmatch(t):
-        return None
-    if not any(c.isalpha() for c in t):
-        return None
-    return t
-
-
-#: A unit typed as its own word, joined onto the number before it (`2500 usd`, `1.5 %`, `3 x`).
-_UNIT_WORDS: Final = frozenset({"usd", "usdt", "usdc", "$", "%", "k", "x"})
-#: A unit typed as its own word BEFORE the number (`x 3`, `$ 2500`, `usd 2500`).
-_UNIT_PREFIXES: Final = frozenset({"x", "$", "usd", "usdt", "usdc"})
-#: G1: what a word sheds before it is classified — trailing punctuation and closing brackets, and
-#: a leading opening bracket (`2,5k,` → `2,5k`, `tp...` → `tp`, `(2%)` → `2%`).
-_TRAILING_PUNCT: Final = ",;.:!?)]}"
-_LEADING_PUNCT: Final = "([{"
-
-
-def _tokens(words: list[str]) -> list[str]:
-    """G1: whitespace words, split again on commas that are not inside a value (`_WHOLE_TOKEN`).
-    A unit typed as its own word joins its number when the result is one reader's (`2500 usd` →
-    `2500usd`, `x 3` → `x3`, `sl3 x` → `sl3x`; `$1000 x` stays apart), a spaced `x` between two
-    numbers joins the one that reads as a leverage (`1000 x 10` → `1000`, `x10`), and
-    `stop loss` / `take profit` join into one marker (`stop loss2` → `stop-loss2`) — so the line
-    and `parse_value` always see the same tokens. Each word first sheds its edge punctuation
-    (`_TRAILING_PUNCT`, `_LEADING_PUNCT`); a word that is only punctuation is dropped."""
-    out: list[str] = []
-    for raw in " ".join(words).split():
-        word = raw.lstrip(_LEADING_PUNCT).rstrip(_TRAILING_PUNCT)
-        if not word:
-            continue
-        out.extend([word] if _WHOLE_TOKEN.fullmatch(word.lower()) else
-                   [p for p in word.split(",") if p])
-    merged: list[str] = []
-    i = 0
-    while i < len(out):
-        token = out[i]
-        i += 1
-        if (token.lower() == "x" and merged and i < len(out)
-                and _is_number(merged[-1]) and _is_number(out[i])):
-            # a spaced x between two numbers: the one that reads as a leverage, the right first
-            if _read_token("leverage", "x" + out[i]) is not None:
-                merged.append("x" + out[i])
-                i += 1
-                continue
-            if _read_token("leverage", merged[-1] + "x") is not None:
-                merged[-1] += "x"
-                continue
-        if merged:
-            prev = merged[-1]
-            joined = prev + token
-            if ((token.lower() in _UNIT_WORDS or prev.lower() in _UNIT_PREFIXES)
-                    and _WHOLE_TOKEN.fullmatch(joined.lower()) and _one_reader(joined)):
-                merged[-1] = joined
-                continue
-            second = _TWO_WORD_MARKERS.get(prev.lower())
-            if second is not None and token.lower().startswith(second) and _MARKER_TOKEN.fullmatch(
-                f"{prev}-{token}".lower()
-            ):
-                merged[-1] = f"{prev}-{token}"
-                continue
-        merged.append(token)
-    return merged
-
-
 def _warm_universe() -> frozenset[str]:
-    """The asset universe as `asset_universe`'s cache holds it right now: empty when that cache is
-    cold or past its TTL. It never fetches — a typed line must not wait on a resource read."""
-    perf = asset_universe._cached_perf
-    if not isinstance(perf, dict):
-        return frozenset()
-    if time.time() - asset_universe._cached_at >= asset_universe._CACHE_TTL_SECONDS:
-        return frozenset()
-    by_asset = perf.get("byAsset")
-    return frozenset(str(k).upper() for k in by_asset) if isinstance(by_asset, dict) else frozenset()
-
-
-def _pick_coin(candidates: list[str], known: Collection[str]) -> str | None:
-    """Of the words that could be the coin: one in the warm asset universe, else one in
-    QUICK_COINS or the chat's watched coins, else the first."""
-    if not candidates:
-        return None
-    for pool in (_warm_universe(), frozenset(QUICK_COINS) | {k.upper() for k in known}):
-        hit = next((c for c in candidates if c in pool), None)
-        if hit is not None:
-            return hit
-    return candidates[0]
+    """The coin list as `asset_universe`'s cache holds it right now: empty when that cache is cold
+    or past its TTL. It never fetches — `parse_line` must not wait on a resource read; a typed
+    `/check` fetches first (`on_command`) and passes what it got."""
+    return asset_universe.warm_coins() or frozenset()
 
 
 def _claim_marked_values(lows: list[str]) -> tuple[set[int], list[tuple[str, str]]]:
@@ -419,16 +297,19 @@ def _claim_marked_values(lows: list[str]) -> tuple[set[int], list[tuple[str, str
     return owned, [(m.group("m"), found[i]) for i, m in markers if i in found]
 
 
-def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
+def parse_line(
+    words: list[str], known: Collection[str] = (), universe: Collection[str] | None = None
+) -> Draft:
     """`/check`'s words → a draft, forgivingly (copy v3, "Typing is forgiving").
 
     Any order, any case. `buy`/`sell` are long/short, and a one-letter slip of `long` or `short`
     still counts. Values follow THE GRAMMAR above (G1–G6): a marker always consumes its value, a
     stop through `parse_value("stop", …)`; an unmarked value goes to the size or the leverage
-    reader. Words it does not know are ignored: when several could be the coin, a coin the warm
-    asset universe lists wins, then one of QUICK_COINS or `known` (the chat's watched coins), then
-    the first. A value a reader refuses is ignored too, so the default stands — the answer's first
-    line shows what was checked.
+    reader. Words it does not know are ignored: when several could be the coin, a coin on the coin
+    list wins (`universe`, what the typed command fetched; when None, the warm cache), then one of
+    QUICK_COINS or `known` (the chat's watched coins), then the first. A value a reader refuses is
+    ignored too, so the default stands — the answer's first line shows what was checked. It never
+    fetches.
     """
     tokens = _tokens(words)
     lows = [t.lower() for t in tokens]
@@ -464,69 +345,14 @@ def parse_line(words: list[str], known: Collection[str] = ()) -> Draft:
             continue
         if (coin := _coin_of(token)) is not None and coin not in candidates:
             candidates.append(coin)
+    coins = _warm_universe() if universe is None else frozenset(c.upper() for c in universe)
     return Draft(
-        _pick_coin(candidates, known), side, DEFAULT_SIZE_USD if size is None else size,
+        pick_coin(candidates, known, coins), side, DEFAULT_SIZE_USD if size is None else size,
         leverage, stop,
     )
 
 
-#: A number and the units typed on it: a `-`, a `$` or usd prefix, an `x` prefix or suffix, `k`,
-#: `%`, and a usd (or `$`) suffix. Any mix is matched, so a foreign unit is SEEN and refused.
-_UNIT_TOKEN: Final = re.compile(
-    rf"^(?P<minus>-)?(?P<dollar>{_CUR_PREFIX})?(?P<xpre>x)?(?P<n>{_NUM})(?P<k>k)?(?P<x>x)?(?P<pct>%)?"
-    rf"(?P<cur>\$|usd|usdt|usdc)?$"
-)
-#: The units each reader takes (TG-CHECK-W1-R2 rulings 2026-12-20T18:23 and 18:38): a value carrying
-#: any other is None for that reader — `2.5k` after `sl` is a $2,500 price level, never a 2.5% stop.
-#: The stop reader drops a minus (`-1.5%` → 1.5); a minus is foreign to the size and the leverage.
-READER_UNITS: Final[dict[Field, frozenset[str]]] = {
-    "size": frozenset({"$", "k", "usd"}),
-    "leverage": frozenset({"x"}),
-    "stop": frozenset({"%", "-"}),
-}
 _EDGE_PUNCT: Final = "\"'()[]{}!?;:"
-
-
-def _units_of(low: str) -> tuple[str, frozenset[str]] | None:
-    """One token's number and the units typed on it (a marker's attached value, or a `:`/`=`-led
-    value, counts), or None."""
-    if (marker := _MARKER_TOKEN.fullmatch(low)) is not None and marker.group("v"):
-        low = marker.group("v")
-    elif led := _SEP_LED.fullmatch(low):
-        low = led.group("v")
-    m = _UNIT_TOKEN.fullmatch(low)
-    if m is None:
-        return None
-    units = {unit for unit, group in (("-", "minus"), ("x", "xpre"), ("k", "k"), ("x", "x"),
-                                      ("%", "pct")) if m.group(group)}
-    for group in ("dollar", "cur"):
-        if m.group(group):
-            units.add("$" if m.group(group) == "$" else "usd")
-    return m.group("n"), frozenset(units)
-
-
-def _is_number(token: str) -> bool:
-    return _UNIT_TOKEN.fullmatch(token.lower()) is not None
-
-
-def _one_reader(token: str) -> bool:
-    """Every unit on `token` belongs to one reader (G1's join rule)."""
-    got = _units_of(token.lower())
-    return got is not None and any(got[1] <= units for units in READER_UNITS.values())
-
-
-def _read_token(field: Field, token: str) -> float | None:
-    """`field`'s reading of ONE token: None on a foreign unit or a value the tool refuses."""
-    got = _units_of(token.lower())
-    if got is None:
-        return None
-    number, units = got
-    if units - READER_UNITS[field]:
-        return None
-    value = _number(number)
-    if value is not None and "k" in units:
-        value *= 1000
-    return _in_range(field, value)
 
 
 def parse_value(field: Field, text: str) -> float | None:
@@ -1272,8 +1098,12 @@ async def on_command(db: Database, chat_id: int, message: Any, words: list[str])
     if wall is not None:
         await send_reply(message, wall)
         return
-    await _advance(db, chat_id, parse_line(words, watched_coins(db, chat_id)), query=None,
-                   origin=message)
+    # TG-FORGIVING-W1: the line is read against the coins the bot tracks (copy T5, rule 2), so
+    # `/check i want to long DOGE` reads DOGE. The fetch is bounded and never raises; None → the
+    # warm cache, as before.
+    universe = await asyncio.to_thread(asset_universe.coin_list) if words else None
+    await _advance(db, chat_id, parse_line(words, watched_coins(db, chat_id), universe),
+                   query=None, origin=message)
 
 
 async def on_callback(db: Database, chat_id: int, query: Any) -> None:

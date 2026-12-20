@@ -995,6 +995,82 @@ def test_the_parser_never_fetches_the_universe(monkeypatch: pytest.MonkeyPatch) 
     assert parse_line("i want to long BTC".split()).coin == "BTC"
 
 
+# ── TG-FORGIVING-W1: a typed /check reads its line against the coin list it fetched ──────────────
+
+#: The only W1 PARSER_TABLE rows a coin list can change: each holds a second coin-shaped word, and
+#: reads differently only when that word is listed and the real coin is not. The live list holds
+#: none of them (the evidence file records the read), so every W1 row reads as before.
+COIN_LIST_ROWS: Final = {
+    "i want to long BTC": "WANT", "go long eth": "GO", "should i short sol": "SHOULD",
+    "can i long btc": "CAN", "BTC long take profit around 110k": "AROUND",
+}
+
+
+def test_only_the_listed_w1_rows_can_change_with_the_coin_list() -> None:
+    changed = {}
+    for line, want in PARSER_TABLE:
+        for token in check._tokens(line.split()):
+            coin = check._coin_of(token)
+            if coin and parse_line(line.split(), universe={coin}).coin != want[0]:
+                changed[line] = coin
+    assert changed == COIN_LIST_ROWS
+
+
+def test_a_given_coin_list_outranks_the_warm_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    _warm_universe(monkeypatch, ["PEPE"])
+    assert parse_line("want PEPE DOGE long".split(), universe={"DOGE"}).coin == "DOGE"
+    assert parse_line("want PEPE DOGE long".split()).coin == "PEPE"
+
+
+async def test_a_typed_check_fetches_the_coin_list_so_doge_reads_as_doge(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    monkeypatch.setattr(asset_universe, "coin_list", lambda: frozenset({"BTC", "ETH", "DOGE"}))
+    await bot.say(4180, "/check i want to long DOGE")
+    assert tool.calls == [("pre_trade_check", {"coin": "DOGE", "side": "long", "sizeUsd": 1000})]
+
+
+async def test_with_no_coin_list_a_typed_check_reads_as_before(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    monkeypatch.setattr(asset_universe, "coin_list", lambda: None)
+    await bot.say(4181, "/check i want to long BTC")
+    assert tool.calls == [("pre_trade_check", {"coin": "BTC", "side": "long", "sizeUsd": 1000})]
+
+
+def test_the_coin_list_waits_a_bounded_time_then_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold cache and a fetch that hangs: the command gets None (coin shapes) within the bound,
+    and never an exception."""
+    import threading
+
+    release = threading.Event()
+
+    def _slow(*_a: Any, **_k: Any) -> None:
+        release.wait(5)
+        return None
+
+    asset_universe._reset_cache_for_test()
+    monkeypatch.setattr(asset_universe, "_fetch_perf", _slow)
+    monkeypatch.setattr(asset_universe, "_in_flight", None)
+    started = time.perf_counter()
+    try:
+        assert asset_universe.coin_list(timeout_s=0.2) is None
+    finally:
+        release.set()
+    assert time.perf_counter() - started < 1.0
+
+
+def test_the_coin_list_is_the_warm_cache_without_a_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _no_fetch(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("fetched while the cache was warm")
+
+    _warm_universe(monkeypatch, ["PEPE", "WIF"])
+    monkeypatch.setattr(asset_universe, "_fetch_perf", _no_fetch)
+    assert asset_universe.coin_list() == {"PEPE", "WIF"}
+
+
 def test_the_parser_table_has_at_least_15_lines_with_typos() -> None:
     assert len(PARSER_TABLE) >= 15
     typos = {"BTC lnog", "BTC shrot", "BTC shrt", "BTC loong"}
@@ -1955,12 +2031,26 @@ FUZZ_SEED: Final = 2026_12_20
 FUZZ_LINES: Final = 10_000
 
 
+#: TG-FORGIVING-W1 (review 3, F2/F3): the fuzz's wider alphabet — minus and usd-prefix forms and
+#: spaced units on top of GRAMMAR_FORMS; multi-character tails, `…`, quotes and an emoji; leading
+#: brackets and quotes. Written out, not derived from the tokenizer.
+FUZZ_FORMS: Final = GRAMMAR_FORMS + (
+    "-2%", "-1.5", "-2500", "-3x", "-$2,500", "usd2500", "usdt2,500", "usd 2500", "USDC 2.5k",
+    "x 3", "$ 2500", "95 k", "2.5 k usd", "1.5 %",
+)
+FUZZ_TAILS: Final = ("", *TRAILING, "…", '"', "'", "”", "’", "🚀", "🔥🔥", "!!", "?!", "...", "),",
+                     ".)", "!)", '".', "…🚀", "✅", "❤️")
+FUZZ_LEADS: Final = ("", "(", "[", "{", '"', "'", "“", "«")
+#: A word that is two words (`2.5 k usd`) never takes an attached join: `sl2.5 k usd` is not a form.
+_SPACED_FORMS: Final = tuple(f for f in FUZZ_FORMS if " " in f)
+
+
 def _fuzz_group(rng: random.Random) -> str:
     marker = rng.choice(STOP_MARKERS + TARGET_MARKERS)
-    form = rng.choice(GRAMMAR_FORMS)
-    joins = ["", " "] if not form.startswith(_STOP_WORDS_OF_FORMS) else [" "]
+    form = rng.choice(FUZZ_FORMS)
+    joins = [" "] if form.startswith(_STOP_WORDS_OF_FORMS) or form in _SPACED_FORMS else ["", " "]
     join = rng.choice(joins + [f" {c} " for c in CONNECTORS])
-    return f"{marker}{join}{form}{rng.choice(('', *TRAILING))}"
+    return f"{rng.choice(FUZZ_LEADS)}{marker}{join}{form}{rng.choice(FUZZ_TAILS)}"
 
 
 def _fuzz_lines() -> list[tuple[str, str, str]]:
@@ -1968,16 +2058,26 @@ def _fuzz_lines() -> list[tuple[str, str, str]]:
     out = []
     for _ in range(FUZZ_LINES):
         coin, side = rng.choice(("BTC", "ETH", "SOL")), rng.choice(("long", "short"))
-        parts = [coin, side, *(_fuzz_group(rng) for _ in range(rng.randint(1, 3)))]
+        dressed = [f"{rng.choice(FUZZ_LEADS)}{w}{rng.choice(FUZZ_TAILS)}" for w in (coin, side)]
+        parts = [*dressed, *(_fuzz_group(rng) for _ in range(rng.randint(1, 3)))]
         rng.shuffle(parts)
         out.append((" ".join(parts), coin, side))
     return out
 
 
+def test_grammar_property_5_alphabet_holds_every_review_3_class() -> None:
+    """The wider alphabet is the property's subject, so its vacuity guard sits where it is built:
+    each review 3 class is present in the corpus, not only in the tuples."""
+    corpus = " ".join(line for line, _, _ in _fuzz_lines())
+    for needle in ("…", '"', "🚀", "!!", "-2%", "usd2500", "x 3", "$ 2500", "95 k", "(", "«"):
+        assert needle in corpus, needle
+
+
 def test_grammar_property_5_a_seeded_fuzz_never_sizes_or_levers_a_marked_value() -> None:
     """The gate the build law requires after the 5th same-class fix: 10,000 seeded lines of a coin,
-    a side and 1-3 groups (marker, connector, a G2 or copy form, a trailing character) in any
-    order. Every line keeps bar (a): size $1,000 and no leverage."""
+    a side and 1-3 groups (marker, connector, a G2, copy, minus, usd-prefix or spaced form, a tail
+    of one or more characters, a leading bracket or quote) in any order, the coin and the side
+    dressed the same way. Every line keeps bar (a): size $1,000 and no leverage."""
     lines = _fuzz_lines()
     assert len(set(lines)) > 9_000  # the corpus is built here, so its vacuity guard is too
     started = time.perf_counter()

@@ -15,12 +15,19 @@ loopback-reachable, no new cross-repo contract. We reuse that read path.
 Defensive: any fetch failure returns an empty list — the caller degrades
 (shows the user a "couldn't load the asset list, try specific coins" path)
 rather than crashing. 5-minute in-process cache mirrors ``coverage_nudge``.
+
+TG-FORGIVING-W1: ``coin_list()`` is the typed commands' read of the same cache — warm, else one
+fetch bounded by ``COIN_LIST_TIMEOUT_S``, else None (the caller falls back to coin shapes).
+``warm_coins()`` is its cache-only half, for paths that must never wait.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
 
 from .mcp_client import McpClient, McpError, from_env
@@ -73,6 +80,48 @@ def _by_asset(mcp: McpClient | None) -> dict[str, Any]:
 def get_asset_universe(mcp: McpClient | None = None) -> list[str]:
     """Return the `all`-coins universe (sorted asset symbols). Empty on failure."""
     return sorted(_by_asset(mcp).keys())
+
+
+#: TG-FORGIVING-W1 — the longest a typed command waits for the coin list when the cache is cold.
+COIN_LIST_TIMEOUT_S = 3.0
+_FETCHER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coin-list")
+_in_flight: Future[dict[str, Any] | None] | None = None
+_in_flight_lock = threading.Lock()
+
+
+def warm_coins() -> frozenset[str] | None:
+    """The coin list as the cache holds it right now, or None when the cache is cold or past its
+    TTL. It never fetches."""
+    perf = _cached_perf
+    if not isinstance(perf, dict) or time.time() - _cached_at >= _CACHE_TTL_SECONDS:
+        return None
+    by_asset = perf.get("byAsset")
+    if not isinstance(by_asset, dict) or not by_asset:
+        return None
+    return frozenset(str(k).upper() for k in by_asset)
+
+
+def coin_list(timeout_s: float | None = None) -> frozenset[str] | None:
+    """The coins a typed command checks its words against (copy T5, rule 2): the 5-min cache when
+    warm; else ONE fetch that the command waits on for at most `timeout_s` (a fetch already in
+    flight is shared, never repeated); on failure or timeout the warm cache, then None — the
+    caller then reads coin shapes (`COIN_RE`). It never raises: a command is never blocked on it."""
+    global _in_flight
+    warm = warm_coins()
+    if warm is not None:
+        return warm
+    limit = COIN_LIST_TIMEOUT_S if timeout_s is None else timeout_s
+    with _in_flight_lock:
+        if _in_flight is None or _in_flight.done():
+            _in_flight = _FETCHER.submit(_fetch_perf)
+        future = _in_flight
+    try:
+        future.result(timeout=limit)
+    except FutureTimeout:
+        log.warning("asset_universe: coin list fetch still running after %.1fs", limit)
+    except Exception as exc:  # noqa: BLE001 — _fetch_perf never raises; defensive all the same
+        log.warning("asset_universe: coin list fetch failed: %s", exc)
+    return warm_coins()
 
 
 def get_top_assets(n: int, mcp: McpClient | None = None) -> list[str]:
