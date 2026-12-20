@@ -29,7 +29,17 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 from .capabilities import recognized_rank_tokens
-from .validators import ALERT_TYPES, COIN_RE, EXCHANGE_ALIASES, EXCHANGES
+from .scan_digest import VALID_CADENCES
+from .validators import (
+    ALERT_TYPES,
+    COIN_RE,
+    DEFAULT_ALERT_TYPE,
+    DEFAULT_EXCHANGE,
+    EXCHANGE_ALIASES,
+    EXCHANGES,
+    PUSH_TIMEFRAMES,
+    TIMEFRAMES,
+)
 
 # ── the value layer (G1–G5's shapes; moved verbatim from check.py) ──────────────────────────────
 
@@ -446,8 +456,9 @@ def read(
 
     `coins` is the coin list (or a function returning it, called only when the line holds a
     coin-shaped word); None means unknown — then a coin is any `COIN_RE`-shaped word, picked by
-    G6 (QUICK_COINS or `known`, else the first). Known: only coins on it count — a `many` field
-    keeps every one, a single field the first; a line naming none gets `untracked`."""
+    G6 (QUICK_COINS or `known`, else the first; a `many` field keeps them all). Known: only the
+    coins on it count — a `many` field keeps every one, a single field the first — and a line
+    naming none is read by its coin shapes as above, with the first named in `untracked`."""
     toks = tokens(words)
     lows = [t.lower() for t in toks]
     has = {s.kind for s in command.fields}
@@ -533,6 +544,7 @@ def read(
     spec = command.spec("coin")
     if spec is not None and (candidates or ambiguous):
         coin_list = coins() if callable(coins) else coins
+        hits: list[str] = []
         if coin_list is not None:
             listed = {c.upper() for c in coin_list}
             hits = [c for c in candidates if c in listed]
@@ -543,17 +555,20 @@ def read(
                 if venue_coin is not None:
                     hits = [venue_coin]
                     ambiguous.remove(venue_coin)
-            for c in (hits if spec.many else hits[:1]):
-                put("coin", c)
-            claimed.extend(hits)
             if not hits and candidates:
+                # none tracked: the coin shapes decide, as with no list, so the command's own
+                # path gives its unknown-coin reply for the first one — never a silent default
                 untracked = candidates[0]
-            unknown.extend(c for c in candidates if c not in hits)
+        if hits:
+            chosen = hits if spec.many else hits[:1]
         elif candidates:
-            chosen = candidates if spec.many else [pick_coin(candidates, known, ()) or ""]
-            for c in chosen:
-                put("coin", c)
-            claimed.extend(chosen)
+            chosen = list(candidates) if spec.many else [pick_coin(candidates, known, ()) or ""]
+        else:
+            chosen = []
+        for c in chosen:
+            put("coin", c)
+        claimed.extend(chosen)
+        unknown.extend(c for c in candidates if c not in chosen)
     for venue in ambiguous:
         put("exchange", venue)
         claimed.append(venue)
@@ -580,3 +595,79 @@ def read(
         unserved=frozenset(unserved) - supplied, unknown=tuple(unknown), untracked=untracked,
         claimed=tuple(claimed),
     )
+
+
+# ── each command's fields (TG-FORGIVING-W1 CH2) ─────────────────────────────────────────────────
+# A command that takes words declares them here, once; its handler reads through `read` and so
+# forgives for free (any order, any case, common spellings, unknown words skipped, defaults, the
+# limit). Bare commands keep their handlers' own defaults (/help's promise).
+
+DEFAULT_COIN: Final = "BTC"
+DEFAULT_TIMEFRAME: Final = "1h"
+SCAN_DEFAULT_COUNT: Final = 20
+SCAN_DEFAULT_TIMEFRAME: Final = "15m"
+SCAN_MAX_COUNT: Final = 100
+FUNDING_DEFAULT_COUNT: Final = 5
+FUNDING_MAX_COUNT: Final = 20
+_CADENCES: Final = frozenset(VALID_CADENCES)
+_ALL_ROW: Final[tuple[Kind, ...]] = ("coin", "timeframe", "exchange")
+
+#: /watch COINS TFS [EXCH] [TYPE]: a watch keeps sending, so a missing coin or timeframe is ASKED
+#: for (rule 5), never defaulted; 1m cannot be scheduled.
+WATCH: Final = Command("watch", (
+    Spec("coin", required=True, many=True),
+    Spec("timeframe", required=True, many=True, serves=PUSH_TIMEFRAMES),
+    Spec("exchange", default=(DEFAULT_EXCHANGE,), many=True),
+    Spec("alert_type", default=DEFAULT_ALERT_TYPE),
+), all_binds=_ALL_ROW)
+#: /regime and /call COIN TF [EXCH]: every part defaults (rule 4), so `/regime eth` is ETH 1h.
+REGIME: Final = Command("regime", (
+    Spec("coin", default=DEFAULT_COIN),
+    Spec("timeframe", default=DEFAULT_TIMEFRAME, serves=TIMEFRAMES),
+    Spec("exchange", default=DEFAULT_EXCHANGE),
+))
+CALL: Final = Command("call", REGIME.fields)
+#: /scan [lens] [N] [TF] [EXCH]: the whole market, so a coin is an unknown word.
+SCAN: Final = Command("scan", (
+    Spec("count", default=SCAN_DEFAULT_COUNT, limit=SCAN_MAX_COUNT),
+    Spec("timeframe", default=SCAN_DEFAULT_TIMEFRAME, serves=TIMEFRAMES),
+    Spec("exchange", default=DEFAULT_EXCHANGE),
+    Spec("lens"),
+))
+#: /scanwatch: /scan's fields on the push timeframes, plus a cadence (`every 4h`, or a second
+#: timeframe as before: `4h 1h` is a 4h scan sent every 1h).
+SCANWATCH: Final = Command("scanwatch", (
+    Spec("count", default=SCAN_DEFAULT_COUNT, limit=SCAN_MAX_COUNT),
+    Spec("timeframe", default=SCAN_DEFAULT_TIMEFRAME, serves=PUSH_TIMEFRAMES),
+    Spec("exchange", default=DEFAULT_EXCHANGE),
+    Spec("lens"),
+    Spec("cadence", serves=_CADENCES),
+), second_timeframe_is_cadence=True)
+#: /unscanwatch names a digest by /scanwatch's fields; any timeframe that was ever added.
+UNSCANWATCH: Final = Command("unscanwatch", (
+    Spec("count", default=SCAN_DEFAULT_COUNT, limit=SCAN_MAX_COUNT),
+    Spec("timeframe", default=SCAN_DEFAULT_TIMEFRAME, serves=TIMEFRAMES),
+    Spec("exchange", default=DEFAULT_EXCHANGE),
+    Spec("lens"),
+    Spec("cadence", serves=_CADENCES),
+), second_timeframe_is_cadence=True)
+#: /funding [N]: cross-venue, so a count only; 25 is the top 20 (rule 6).
+FUNDING: Final = Command("funding", (
+    Spec("count", default=FUNDING_DEFAULT_COUNT, limit=FUNDING_MAX_COUNT),
+))
+#: /unwatch [COIN] [TF] [EXCH]: removal accepts any timeframe that could ever have been added;
+#: with a coin and a timeframe it removes, with less it lists (rule 7).
+UNWATCH: Final = Command("unwatch", (
+    Spec("coin"),
+    Spec("timeframe", serves=TIMEFRAMES),
+    Spec("exchange"),
+), all_binds=_ALL_ROW)
+#: /notifications off | on.
+NOTIFICATIONS: Final = Command("notifications", (Spec("toggle"),))
+
+#: Every command that reads words through `read`, by name.
+COMMANDS: Final[dict[str, Command]] = {
+    c.name: c for c in (
+        WATCH, REGIME, CALL, SCAN, SCANWATCH, UNSCANWATCH, FUNDING, UNWATCH, NOTIFICATIONS,
+    )
+}

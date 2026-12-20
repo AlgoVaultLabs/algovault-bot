@@ -25,10 +25,15 @@ def _exhaust(db: Database, chat_id: int) -> None:
 # ── /regime ───────────────────────────────────────────────────
 
 
-def test_regime_error_on_invalid_args(tmp_db: Database) -> None:
-    # TG-COPY-DEFAULTS-VENUES-W1: 1 arg (missing TF) → friendly error; bare [] → default.
-    reply = handle_regime(tmp_db, 1, "u", "en", ["BTC"])
-    assert "couldn't read that regime check" in reply
+def test_regime_coin_alone_reads_its_1h_on_binance(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # TG-FORGIVING-W1 (flipped from the C5 format wall): a coin alone takes the defaults (rule 4).
+    asked: list[tuple[str, str]] = []
+    monkeypatch.setattr(handlers, "_regime_via_mcp",
+                        lambda c, tf, ex: asked.append((c, ex)) or {"regime": "RANGING"})
+    reply = handle_regime(tmp_db, 1, "u", "en", ["Eth"])
+    assert asked == [("ETH", "BINANCE")] and "ETH 1h" in reply
 
 
 def test_regime_success_consumes_one(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -209,10 +214,13 @@ _FUNDING_RESULT = {
 }
 
 
-def test_funding_error_on_bad_arg(tmp_db: Database) -> None:
-    # TG-COPY-DEFAULTS-VENUES-W1 (R6): invalid arg → friendly error; bare [] → top 5.
+def test_funding_an_unknown_word_is_skipped(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    # TG-FORGIVING-W1 (flipped from the format wall): `banana` is skipped → the bare top 5.
+    asked: list[int] = []
+    monkeypatch.setattr(handlers, "_funding_via_mcp",
+                        lambda limit, bps: asked.append(limit) or _FUNDING_RESULT)
     reply = handlers.handle_funding(tmp_db, 1, "u", "en", ["banana"])
-    assert "couldn't read that funding request" in reply
+    assert asked == [5] and "Funding arb" in reply
 
 
 def test_funding_success_renders_and_charges(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:

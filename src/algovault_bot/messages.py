@@ -637,50 +637,13 @@ def removal_cancelled_message() -> str:
     return "Cancelled — nothing removed."
 
 
-def usage_watch_message() -> str:
-    return (
-        # TG-COPY-DEFAULTS-VENUES-W1 (R3): fires only on UNPARSEABLE /watch — bare
-        # /watch now runs the BTC 1h Binance calls default (handle_watch), not this.
-        "🤔 I couldn't read that watch.\n"
-        "\n"
-        "Format: /watch <coin> <timeframe> [exchange] [regime|calls|both]\n"
-        "Exchange and alert type are optional. Defaults: Binance, calls.\n"
-        "\n"
-        "Try:\n"
-        "   /watch BTC 4h\n"
-        "   /watch ETH 1h Bybit regime\n"
-        "\n"
-        "Tip: just type /watch for BTC 1h on Binance.\n"
-        "❓ Full guide → /help"
-    )
+# The watch wizard's two prompts (TG-BUTTON-UX-W1). TG-FORGIVING-W1 (rule 5): a typed /watch
+# missing its coin or its timeframe gets the same prompt and grid instead of a format wall.
+WATCH_COIN_PROMPT = "📈 Watch a coin or TradFi asset — tap one, or 🔤 type any ticker:"
 
 
-def usage_unwatch_message() -> str:
-    return (
-        "Send /unwatch on its own to tap a watch off your list.\n"
-        "Or type: /unwatch <COIN> <TF> [EXCH]   (TF/EXCH can be \"all\")\n"
-        "Example: /unwatch BTC 4h"
-    )
-
-
-def scan_error_message(arg: str) -> str:
-    # TG-COPY-DEFAULTS-VENUES-W1 (R4): fires only on an UNPARSEABLE /scan token; {arg} is
-    # the offending token (bare /scan runs the oi/20/15m/Binance default, not this).
-    return (
-        f"🤔 I didn't recognize \"{arg}\" in that scan.\n"
-        "\n"
-        "Format: /scan [lens] [how many] [timeframe] [exchange]\n"
-        "Everything is optional. Default: top 20 by open interest, Binance, 15m.\n"
-        "\n"
-        "Try:\n"
-        "   /scan            top 20 by open interest\n"
-        "   /scan nfr 20     20 most-crowded shorts\n"
-        "   /scan gain 1h    top 24h gainers, 1h\n"
-        "\n"
-        "Lenses: oi, volume, gainers, losers, movers, funding_positive, funding_negative, volatility, oi_change\n"
-        "Want specific coins? Use /watch — scan ranks the whole market.\n"
-        "❓ Full guide → /help"
-    )
+def watch_tf_prompt(coin: str) -> str:
+    return f"📈 {coin} — pick a timeframe:"
 
 
 def symbol_unknown_message(coin: str, exchange: str) -> str:

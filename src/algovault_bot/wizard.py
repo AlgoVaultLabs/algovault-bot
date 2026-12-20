@@ -13,6 +13,7 @@ reuses the exact same business logic the typed `/watch` path runs.
 from __future__ import annotations
 
 import warnings
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from telegram import ForceReply, Message, Update
@@ -27,7 +28,7 @@ from telegram.ext import (
 )
 from telegram.warnings import PTBUserWarning
 
-from . import keyboards
+from . import keyboards, messages
 from .notices import MoneyNotice
 from .reply import send_reply
 from .validators import ValidationError, normalize_coin
@@ -42,36 +43,90 @@ S_KIND, S_TOPN, S_TF, S_EXCHANGE = range(4)
 _SUD = "wz_scan"
 
 
+@dataclass(frozen=True)
+class WatchAsk:
+    """TG-FORGIVING-W1 (rule 5): a typed /watch missing its coin or its timeframe. ``text`` is
+    the prompt; ``spec`` is the typed line, opaque here, handed back to ``finish_watch`` with
+    the tapped coin or timeframe so the typed path commits it (typed or default exchange/type)."""
+
+    text: str
+    spec: object
+    needs_coin: bool
+    needs_timeframe: bool
+
+
+#: (update, ctx, spec, tapped coin, tapped timeframe) → commits and shows the card.
+FinishWatch = Callable[
+    [Update, ContextTypes.DEFAULT_TYPE, object, "str | None", "str | None"], Awaitable[None]
+]
+_ASK = "ask"  # the in-flight pick's key for a WatchAsk
+
+
 def build_watch_conversation(
     db: Any,
     *,
-    typed_watch: Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]],
+    typed_watch: Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[WatchAsk | None]],
     commit_watch: Callable[[int, str, str, str, str], str],
     get_popular_coins: Callable[[], list[str]],
     get_universe: Callable[[], list[str]],
+    finish_watch: FinishWatch | None = None,
 ) -> ConversationHandler:
-    """Watch wizard: COIN → TF → EXCHANGE → MODE → (commit + card)."""
+    """Watch wizard: COIN → TF → EXCHANGE → MODE → (commit + card).
 
-    def _pick(ctx: ContextTypes.DEFAULT_TYPE) -> dict[str, str]:
+    TG-FORGIVING-W1 (rule 5): a typed /watch missing its coin or its timeframe enters here too —
+    ``typed_watch`` returns a ``WatchAsk``; the wizard asks for what is missing with its own
+    prompt and grid, and the tap that completes the line goes to ``finish_watch``."""
+
+    def _pick(ctx: ContextTypes.DEFAULT_TYPE) -> dict[str, Any]:
         if ctx.user_data is None:  # pragma: no cover - PTB always provides it under polling
             return {}
         return ctx.user_data.setdefault(_UD, {})
 
     async def _send_coin_grid(send: Callable[..., Awaitable[Any]]) -> int:
         coins = get_popular_coins() or list(keyboards.FALLBACK_POPULAR_COINS)
-        await send(
-            "📈 Watch a coin or TradFi asset — tap one, or 🔤 type any ticker:",
-            reply_markup=keyboards.coin_grid_kb(coins, "wz"),
-        )
+        await send(messages.WATCH_COIN_PROMPT, reply_markup=keyboards.coin_grid_kb(coins, "wz"))
         return W_COIN
+
+    def _ask(ctx: ContextTypes.DEFAULT_TYPE) -> WatchAsk | None:
+        ask = _pick(ctx).get(_ASK)
+        return ask if isinstance(ask, WatchAsk) and finish_watch is not None else None
 
     async def _entry_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         # TG-COPY-DEFAULTS-VENUES-W1: the bare TYPED /watch now runs the default
         # (handle_watch defaults to BTC 1h Binance calls) instead of launching the wizard
         # — always delegate. The button path (mnu:watch → _entry_menu) STILL opens the wizard.
+        # TG-FORGIVING-W1 (rule 5): a typed line missing its coin or timeframe comes back as
+        # a WatchAsk — ask for the missing part here, then finish the typed line.
         if update.message is None:
             return ConversationHandler.END
-        await typed_watch(update, ctx)
+        _pick(ctx).clear()
+        ask = await typed_watch(update, ctx)
+        if ask is None or finish_watch is None:
+            return ConversationHandler.END
+        _pick(ctx)[_ASK] = ask
+        if ask.needs_coin:
+            coins = get_popular_coins() or list(keyboards.FALLBACK_POPULAR_COINS)
+            await update.message.reply_text(
+                ask.text, reply_markup=keyboards.coin_grid_kb(coins, "wz")
+            )
+            return W_COIN
+        await update.message.reply_text(
+            ask.text, reply_markup=keyboards.tf_grid_kb("wz", push_only=True)
+        )
+        return W_TF
+
+    async def _coin_given(update: Update, ctx: ContextTypes.DEFAULT_TYPE, coin: str) -> int | None:
+        """A typed line that still needs its coin: the coin completes it, unless the timeframe
+        is missing too (then the timeframe grid follows, as in the wizard). None = no ask."""
+        ask = _ask(ctx)
+        if ask is None:
+            return None
+        if ask.needs_timeframe:
+            _pick(ctx)[_ASK] = WatchAsk(ask.text, ask.spec, needs_coin=False, needs_timeframe=True)
+            return None
+        assert finish_watch is not None
+        await finish_watch(update, ctx, ask.spec, coin, None)
+        _pick(ctx).clear()
         return ConversationHandler.END
 
     async def _entry_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -88,8 +143,11 @@ def build_watch_conversation(
             return W_COIN
         await q.answer()
         _pick(ctx)["coin"] = q.data.split(":", 2)[2]
+        if (done := await _coin_given(update, ctx, _pick(ctx)["coin"])) is not None:
+            return done
         await q.edit_message_text(
-            f"📈 {_pick(ctx)['coin']} — pick a timeframe:", reply_markup=keyboards.tf_grid_kb("wz", push_only=True)
+            messages.watch_tf_prompt(_pick(ctx)["coin"]),
+            reply_markup=keyboards.tf_grid_kb("wz", push_only=True),
         )
         return W_TF
 
@@ -121,8 +179,10 @@ def build_watch_conversation(
             )
             return W_COIN
         _pick(ctx)["coin"] = coin
+        if (done := await _coin_given(update, ctx, coin)) is not None:
+            return done
         await update.message.reply_text(
-            f"📈 {coin} — pick a timeframe:", reply_markup=keyboards.tf_grid_kb("wz", push_only=True)
+            messages.watch_tf_prompt(coin), reply_markup=keyboards.tf_grid_kb("wz", push_only=True)
         )
         return W_TF
 
@@ -132,6 +192,13 @@ def build_watch_conversation(
             return W_TF
         await q.answer()
         _pick(ctx)["tf"] = q.data.split(":", 2)[2]
+        if (ask := _ask(ctx)) is not None:
+            # TG-FORGIVING-W1 (rule 5): the typed line had its exchange and type (typed or
+            # default) — the timeframe completes it.
+            assert finish_watch is not None
+            await finish_watch(update, ctx, ask.spec, _pick(ctx).get("coin"), _pick(ctx)["tf"])
+            _pick(ctx).clear()
+            return ConversationHandler.END
         await q.edit_message_text(
             f"📈 {_pick(ctx).get('coin')} · {_pick(ctx)['tf']} — pick an exchange:",
             reply_markup=keyboards.exchange_grid_kb("wz"),
@@ -176,7 +243,8 @@ def build_watch_conversation(
             return W_EXCHANGE
         await q.answer()
         await q.edit_message_text(
-            f"📈 {_pick(ctx).get('coin')} — pick a timeframe:", reply_markup=keyboards.tf_grid_kb("wz", push_only=True)
+            messages.watch_tf_prompt(str(_pick(ctx).get("coin"))),
+            reply_markup=keyboards.tf_grid_kb("wz", push_only=True),
         )
         return W_TF
 
@@ -236,9 +304,11 @@ def build_watch_conversation(
     # per_message setting on a mixed conversation — suppress that one known, benign warning.
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=PTBUserWarning)
+        # allow_reentry (TG-FORGIVING-W1): a /watch typed while the wizard waits (it now asks
+        # for a missing coin or timeframe) starts over instead of being swallowed.
         return ConversationHandler(
             entry_points=entry, states=states, fallbacks=fallbacks,
-            per_message=False, name="watch_wizard",
+            per_message=False, name="watch_wizard", allow_reentry=True,
         )
 
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-import pytest
 
 from algovault_bot import handlers
 from algovault_bot.quota import FREE_TIER_MONTHLY_QUOTA, get_quota_state
@@ -92,11 +91,13 @@ def test_exhausted_free_user_blocked_no_scan(tmp_db, monkeypatch):
     assert get_quota_state(tmp_db, 555).used == FREE_TIER_MONTHLY_QUOTA  # not charged
 
 
-def test_bad_arg_returns_error_no_scan(tmp_db, monkeypatch):
-    monkeypatch.setattr(handlers, "_scan_via_mcp", lambda *a, **k: pytest.fail("must not scan on bad args"))
-    reply = handlers.handle_scan(tmp_db, 666, "u", "en", ["BTC,ETH"])
-    # TG-COPY-DEFAULTS-VENUES-W1 (R4): friendly error with the offending token injected.
-    assert "didn't recognize" in reply and "BTC,ETH" in reply
+def test_coins_are_skipped_and_the_default_scan_runs(tmp_db, monkeypatch):
+    # TG-FORGIVING-W1 (flipped from the format wall): a scan ranks the whole market, so coins
+    # are unknown words, skipped — the default scan runs.
+    asked: list[tuple] = []
+    monkeypatch.setattr(handlers, "_scan_via_mcp", lambda *a, **k: asked.append(a) or {"calls": []})
+    handlers.handle_scan(tmp_db, 666, "u", "en", ["BTC,ETH"])
+    assert asked and asked[0][:3] == (20, "15m", "BINANCE")
 
 
 def test_alert_types_derive_to_canonical_set():

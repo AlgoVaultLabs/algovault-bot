@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from algovault_bot.db import Database
 from algovault_bot.handlers import (
     handle_help,
@@ -48,30 +50,59 @@ def test_watch_calls_only_on_hl(tmp_db: Database) -> None:
     assert "SOL · 15m · HL · Trade calls" in reply
 
 
-def test_watch_invalid_coin(tmp_db: Database) -> None:
+# TG-FORGIVING-W1 — these five used a format wall as their bad-input fixture. The grammar now
+# reads each line (rule 2's spellings, unknown words skipped, rule 5's ask), so each is flipped to
+# its new reading, and the refusal it guarded keeps a genuinely bad input (evidence: flipped tests).
+
+
+def test_watch_btc_usd_reads_as_btc(tmp_db: Database) -> None:
     reply = handle_watch(tmp_db, 1, "u", "en", ["BTC-USD", "4h"])
-    assert reply.startswith("❌")
+    assert "BTC · 4h · BINANCE · Trade calls" in reply
+    assert tmp_db.count_watches(1) == 1
 
 
-def test_watch_invalid_timeframe(tmp_db: Database) -> None:
+def test_watch_a_coin_upstream_does_not_know_gets_the_preflight_reply(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from algovault_bot import handlers, messages
+
+    monkeypatch.setattr(handlers, "_validate_symbol",
+                        lambda c, tf, ex: messages.symbol_unknown_message(c, ex))
+    reply = handle_watch(tmp_db, 1, "u", "en", ["NOTACOIN", "4h"])
+    assert reply.startswith("❌ 'NOTACOIN' isn't recognized by AlgoVault on BINANCE.")
+    assert tmp_db.count_watches(1) == 0
+
+
+def test_watch_a_timeframe_it_cannot_read_asks_for_one(tmp_db: Database) -> None:
+    from algovault_bot import messages
+
     reply = handle_watch(tmp_db, 1, "u", "en", ["BTC", "5h"])
-    assert reply.startswith("❌")
+    assert str(reply) == messages.watch_tf_prompt("BTC") and reply.ask is not None
+    assert tmp_db.count_watches(1) == 0
 
 
-def test_watch_invalid_exchange(tmp_db: Database) -> None:
+def test_watch_an_unknown_exchange_word_is_skipped(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from algovault_bot import handlers
+
+    # against the coin list, KRAKEN is no tracked coin and no exchange: an unknown word
+    monkeypatch.setattr(handlers, "_coin_list", lambda: frozenset({"BTC", "ETH"}))
     reply = handle_watch(tmp_db, 1, "u", "en", ["BTC", "4h", "kraken"])
-    assert reply.startswith("❌")
+    assert "BTC · 4h · BINANCE · Trade calls" in reply
 
 
-def test_watch_invalid_type(tmp_db: Database) -> None:
+def test_watch_a_side_word_is_not_an_alert_type(tmp_db: Database) -> None:
     reply = handle_watch(tmp_db, 1, "u", "en", ["BTC", "4h", "BINANCE", "buy"])
-    assert reply.startswith("❌")
+    assert "BTC · 4h · BINANCE · Trade calls" in reply
 
 
-def test_watch_too_few_args_shows_error(tmp_db: Database) -> None:
-    # TG-COPY-DEFAULTS-VENUES-W1: 1 arg (missing TF) → friendly error (bare [] → default).
-    reply = handle_watch(tmp_db, 1, "u", "en", ["BTC"])
-    assert "couldn't read that watch" in reply
+def test_watch_a_coin_alone_asks_for_the_timeframe(tmp_db: Database) -> None:
+    # TG-FORGIVING-W1 rule 5: `/watch btc` → "📈 BTC — pick a timeframe:" + the grid (wizard).
+    reply = handle_watch(tmp_db, 1, "u", "en", ["btc"])
+    assert str(reply) == "📈 BTC — pick a timeframe:"
+    assert reply.ask is not None and reply.ask.coins == ["BTC"] and reply.ask.needs_timeframe
+    assert tmp_db.count_watches(1) == 0
 
 
 def test_unwatch_existing(tmp_db: Database) -> None:

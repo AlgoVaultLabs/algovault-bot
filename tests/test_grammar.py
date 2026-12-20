@@ -232,10 +232,12 @@ def test_a_list_keeps_every_tracked_coin_and_skips_the_rest() -> None:
     assert got.untracked is None
 
 
-def test_with_no_tracked_coin_the_first_coin_shaped_word_is_untracked_never_a_default() -> None:
+def test_with_no_tracked_coin_the_first_coin_shaped_word_is_the_coin_never_a_default() -> None:
     got = _read("LATER banana", ONE_COIN)
-    assert got.value("coin") == "BTC" and "coin" not in got.typed  # the default, not typed
-    assert got.untracked == "LATER"
+    assert got.value("coin") == "LATER" and "coin" in got.typed  # never the BTC default
+    assert got.untracked == "LATER" and got.unknown == ("BANANA",)
+    got = _read("LATER banana 4h")  # a list keeps the coin shapes, as with no coin list
+    assert got.value("coin") == ["LATER", "BANANA"] and got.untracked == "LATER"
 
 
 def test_with_no_coin_list_g6_picks_quick_then_known_then_the_first() -> None:

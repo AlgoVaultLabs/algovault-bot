@@ -15,7 +15,8 @@ import logging
 import os
 import re
 import secrets
-from typing import Sequence
+from dataclasses import dataclass, field, replace
+from typing import Collection, Sequence
 
 from telegram import (
     BotCommand,
@@ -39,7 +40,7 @@ from telegram.ext import (
 from datetime import datetime, timezone
 
 from . import (
-    adoption, asset_universe, batch, chat_member, check, keyboards, messages, referral,
+    adoption, asset_universe, batch, chat_member, check, grammar, keyboards, messages, referral,
     referral_client, remove_picker, signin, signin_token, wizard,
 )
 from .messages import STARS_INTEREST_TOAST
@@ -57,14 +58,7 @@ from .mcp_client import McpError, from_env
 from .validators import (
     DEFAULT_ALERT_TYPE,
     DEFAULT_EXCHANGE,
-    EXCHANGES,
-    TIMEFRAMES,
     ValidationError,
-    normalize_alert_type,
-    normalize_coin,
-    normalize_exchange,
-    normalize_push_timeframe,
-    normalize_timeframe,
 )
 from .notices import MoneyNotice, compose_pull_refusal
 from .reply import send_reply
@@ -77,9 +71,9 @@ from .quota import (
     record_call_delivered,
     resolve_ladder,
 )
-from .capabilities import rank_label, rank_lens_help, recognized_rank_tokens
-from .regime_timeframes import read_note, regime_timeframes, resolve_regime_tf, series
-from .scan_digest import cadence_for_timeframe, is_valid_cadence, render_scan_digest_line
+from .capabilities import rank_label
+from .regime_timeframes import read_note, resolve_regime_tf
+from .scan_digest import cadence_for_timeframe, render_scan_digest_line
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +142,30 @@ def _validate_symbol_impl(coin: str, timeframe: str, exchange: str) -> str | Non
 # untouched).
 def _validate_symbol(coin: str, timeframe: str, exchange: str) -> str | None:
     return _validate_symbol_impl(coin, timeframe, exchange)
+
+
+# ── TG-FORGIVING-W1 — every typed command reads its words through `grammar` ───
+#
+# Each command's fields are declared once (`grammar.COMMANDS`); a handler reads its line with
+# `grammar.read` — any order, any case, common spellings, unknown words skipped, defaults, a
+# count past the limit at the limit. No typed command shows a format wall any more.
+
+
+def _coin_list() -> frozenset[str] | None:
+    """The coins a typed command reads its words against (copy T5, rule 2): the 5-min cache,
+    else one bounded fetch, else None (coin shapes). Test seam, like `_validate_symbol`."""
+    return asset_universe.coin_list()
+
+
+def read_coin_tf_exchange(
+    command: grammar.Command, args: Sequence[str], known: Sequence[str] = ()
+) -> tuple[str, str, str]:
+    """/regime and /call: (coin, timeframe, exchange), each part typed or its default (rule 4).
+    A line naming no coin the bot tracks keeps its first coin-shaped word, so the tool gives
+    today's unknown-coin answer — never a silent BTC. ``known``: the coins the chat watches
+    (G6, when the coin list cannot be had)."""
+    got = grammar.read(command, list(args), coins=_coin_list, known=known)
+    return str(got.value("coin")), str(got.value("timeframe")), str(got.value("exchange"))
 
 
 # ── /start deep-link parameter (BOT-W2) ───────────────────────
@@ -294,11 +312,14 @@ class BatchReply(str):
       committing immediately.
     - ``pending``: the batch spec to stash in ``ctx.user_data`` under a token.
     - ``combos``: the expansion size (for the "Add all N" button label).
+    - ``ask``: a /watch missing its coin or timeframe (TG-FORGIVING-W1 rule 5) — the
+      watch wizard asks for it and finishes this spec.
     """
 
     confirm: bool
     pending: dict | None
     combos: int
+    ask: "WatchSpec | None"
 
     def __new__(
         cls,
@@ -307,11 +328,13 @@ class BatchReply(str):
         confirm: bool = False,
         pending: dict | None = None,
         combos: int = 0,
+        ask: "WatchSpec | None" = None,
     ) -> "BatchReply":
         obj = super().__new__(cls, text)
         obj.confirm = confirm
         obj.pending = pending
         obj.combos = combos
+        obj.ask = ask  # TG-FORGIVING-W1: the text is the wizard prompt for what is missing
         return obj
 
 
@@ -526,8 +549,8 @@ def handle_help(db: Database, chat_id: int, username: str | None, lang_code: str
 
 
 # ── FEATURE-PARITY-CHANNELS-W1 CH3 — /scan (pull the market scanner) ──
-DEFAULT_SCAN_TOP_N = 20
-DEFAULT_SCAN_TF = "15m"
+DEFAULT_SCAN_TOP_N = grammar.SCAN_DEFAULT_COUNT
+DEFAULT_SCAN_TF = grammar.SCAN_DEFAULT_TIMEFRAME
 
 
 def _scan_via_mcp_impl(top_n: int, timeframe: str, exchange: str, rank_by: str | None = None) -> dict:
@@ -549,32 +572,14 @@ def _scan_via_mcp(top_n: int, timeframe: str, exchange: str, rank_by: str | None
     return _scan_via_mcp_impl(top_n, timeframe, exchange, rank_by)
 
 
-def _parse_scan_args(args: list[str]) -> tuple[int, str, str, str | None]:
-    """Tolerant positional parse of [RANK] [TOP_N] [TIMEFRAME] [EXCHANGE] (any order).
-    The scanner ranks the top-N perps by the chosen lens (default OI) — it takes no coin
-    list (use /watch for specific coins). A RANK token is recognized against the
-    /capabilities-advertised set and forwarded RAW (the MCP resolves the alias). Raises
-    ValidationError on an unrecognized token (lens tokens are disjoint from TF/EXCHANGE/digits)."""
-    top_n, timeframe, exchange = DEFAULT_SCAN_TOP_N, DEFAULT_SCAN_TF, DEFAULT_EXCHANGE
-    rank: str | None = None
-    for raw in args:
-        tok = raw.strip()
-        if tok.isdigit():
-            n = int(tok)
-            if not 1 <= n <= 100:
-                # TG-COPY-DEFAULTS-VENUES-W1 (R4): carry ONLY the offending token so
-                # handle_scan injects it into scan_error_message({arg}).
-                raise ValidationError(tok)
-            top_n = n
-        elif tok.lower() in TIMEFRAMES:
-            timeframe = tok.lower()
-        elif tok.upper() in EXCHANGES:
-            exchange = tok.upper()
-        elif tok.lower() in recognized_rank_tokens():
-            rank = tok.lower()
-        else:
-            raise ValidationError(tok)  # R4: offending token → scan_error_message
-    return top_n, timeframe, exchange, rank
+def _parse_scan_args(args: Sequence[str]) -> tuple[int, str, str, str | None]:
+    """/scan [lens] [N] [TF] [EXCH] through the grammar (`grammar.SCAN`): any order, `top 20`,
+    `KC`, `Gate.io`; a word it does not know (a coin included — the scanner ranks the whole
+    market) is skipped, a count past 100 is 100. Never raises. The RANK token is forwarded RAW
+    (the MCP resolves the alias). Bare: top 20 by OI on Binance @ 15m."""
+    got = grammar.read(grammar.SCAN, list(args))
+    return (int(got.value("count")), str(got.value("timeframe")), str(got.value("exchange")),
+            got.value("lens"))
 
 
 def _format_scan_reply(
@@ -600,11 +605,7 @@ def handle_scan(
     """Pull the market scanner (scan_trade_calls) + meter max(1, non-HOLD) against the
     user's monthly quota (HOLD-only scan = 1; paid tiers = no-op via consume_quota)."""
     db.upsert_subscriber(chat_id, username, lang_code)
-    try:
-        top_n, timeframe, exchange, rank = _parse_scan_args(list(args))
-    except ValidationError as e:
-        # TG-COPY-DEFAULTS-VENUES-W1 (R4): {arg} = the offending token (bare /scan defaults).
-        return messages.scan_error_message(str(e))
+    top_n, timeframe, exchange, rank = _parse_scan_args(args)
     state = get_quota_state(db, chat_id)
     if state.exhausted:
         # GROWTH-TG-LEVER-ACTIVATION-W1 (CH2): carry the first-touch acquisition
@@ -656,41 +657,6 @@ _REGIME_GLYPHS = {
     "VOLATILE": "🌪️",
 }
 
-# TG-COPY-DEFAULTS-VENUES-W1 (R5/R7): friendly error blocks — fire ONLY on invalid args
-# (bare /regime + /call now run the BTC 1h Binance default). Self-contained (no ↳ append).
-# TG-REGIME-15M-W1 (C5): a function, so its timeframe list renders from the served set.
-def _usage_regime() -> str:
-    served = series(regime_timeframes(), "or", serial_comma=True)
-    return (
-        "🤔 I couldn't read that regime check.\n"
-        "\n"
-        "Format: /regime <coin> <timeframe> [exchange]\n"
-        f"Regime works on {served}. Exchange optional (default Binance).\n"
-        "\n"
-        "Try:\n"
-        "   /regime BTC 4h\n"
-        "   /regime ETH 1h Bybit\n"
-        "\n"
-        "Tip: just type /regime for BTC 1h on Binance.\n"
-        "❓ Full guide → /help"
-    )
-
-
-_USAGE_CALL = (
-    "🤔 I couldn't read that call.\n"
-    "\n"
-    "Format: /call <coin> <timeframe> [exchange]\n"
-    "Exchange optional (default Binance).\n"
-    "\n"
-    "Try:\n"
-    "   /call BTC 4h\n"
-    "   /call ETH 1h Bybit\n"
-    "\n"
-    "Tip: just type /call for BTC 1h on Binance.\n"
-    "❓ Full guide → /help"
-)
-
-
 def _regime_via_mcp_impl(coin: str, timeframe: str, exchange: str) -> dict:
     """Real call — fires get_market_regime over the internal-bypass MCP edge."""
     with from_env() as cli:
@@ -724,19 +690,6 @@ def _call_via_mcp(coin: str, timeframe: str, exchange: str) -> dict:
     return _call_via_mcp_impl(coin, timeframe, exchange)
 
 
-def _parse_coin_tf_exchange(args: list[str]) -> tuple[str, str, str]:
-    """Parse ``<COIN> <TF> [EXCHANGE]`` for the per-coin on-demand commands.
-    COIN + TF required; EXCHANGE defaults to BINANCE. Raises ValidationError."""
-    if len(args) < 2:
-        raise ValidationError("need a coin and a timeframe")
-    if len(args) > 3:
-        raise ValidationError("too many arguments")
-    coin = normalize_coin(args[0])
-    timeframe = normalize_timeframe(args[1])
-    exchange = normalize_exchange(args[2]) if len(args) >= 3 else DEFAULT_EXCHANGE
-    return coin, timeframe, exchange
-
-
 def _format_regime_reply(
     coin: str, timeframe: str, exchange: str, result: dict, *, asked_tf: str | None = None
 ) -> str:
@@ -762,13 +715,10 @@ def handle_regime(
     """On-demand get_market_regime for one coin. Per-call quota (not HOLD-free):
     an exhausted user is asked to upgrade before the call fires (like /scan)."""
     db.upsert_subscriber(chat_id, username, lang_code)
-    if not args:  # TG-COPY-DEFAULTS-VENUES-W1 (R8): bare /regime → default BTC 1h Binance.
-        coin, timeframe, exchange = "BTC", "1h", DEFAULT_EXCHANGE
-    else:
-        try:
-            coin, timeframe, exchange = _parse_coin_tf_exchange(list(args))
-        except ValidationError:
-            return _usage_regime()  # self-contained friendly error (R5)
+    # TG-FORGIVING-W1: any order, every part defaulted (bare /regime = BTC 1h Binance, as before).
+    coin, timeframe, exchange = read_coin_tf_exchange(
+        grammar.REGIME, args, check.watched_coins(db, chat_id)
+    )
     state = get_quota_state(db, chat_id)
     if state.exhausted:
         # V2 CH1 R3 — still RETURNS a value (L2's `pull` rule), but the value is a
@@ -820,13 +770,10 @@ def handle_call(
     watch engine): a HOLD is always shown free; a BUY/SELL costs 1 call and is
     gated behind the monthly quota."""
     db.upsert_subscriber(chat_id, username, lang_code)
-    if not args:  # TG-COPY-DEFAULTS-VENUES-W1 (R8): bare /call → default BTC 1h Binance.
-        coin, timeframe, exchange = "BTC", "1h", DEFAULT_EXCHANGE
-    else:
-        try:
-            coin, timeframe, exchange = _parse_coin_tf_exchange(list(args))
-        except ValidationError:
-            return _USAGE_CALL  # self-contained friendly error (R7)
+    # TG-FORGIVING-W1: any order, every part defaulted (bare /call = BTC 1h Binance, as before).
+    coin, timeframe, exchange = read_coin_tf_exchange(
+        grammar.CALL, args, check.watched_coins(db, chat_id)
+    )
     try:
         result = _call_via_mcp(coin, timeframe, exchange)
     except McpError as e:
@@ -852,21 +799,8 @@ def handle_call(
 # BOT-FUNDING-SOT-W1: scan_funding_arb was flipped channels.bot=true in the MCP
 # registry (the SOT); this is its bot command. Cross-venue (NO exchange arg) —
 # ranks the largest long/short funding spreads across all 5 venues.
-DEFAULT_FUNDING_LIMIT = 5
+DEFAULT_FUNDING_LIMIT = grammar.FUNDING_DEFAULT_COUNT
 _DEFAULT_FUNDING_MIN_BPS = 5
-
-_USAGE_FUNDING = (  # TG-COPY-DEFAULTS-VENUES-W1 (R6): friendly error; bare /funding = top 5.
-    "🤔 I couldn't read that funding request.\n"
-    "\n"
-    "Format: /funding [how many]\n"
-    "Shows the biggest funding-rate gaps across exchanges.\n"
-    "\n"
-    "Try:\n"
-    "   /funding        top 5 spreads\n"
-    "   /funding 10     top 10 spreads\n"
-    "\n"
-    "❓ Full guide → /help"
-)
 
 
 def _funding_via_mcp_impl(limit: int, min_spread_bps: int) -> dict:
@@ -883,19 +817,10 @@ def _funding_via_mcp(limit: int, min_spread_bps: int) -> dict:
     return _funding_via_mcp_impl(limit, min_spread_bps)
 
 
-def _parse_funding_args(args: list[str]) -> int:
-    """Parse the optional [TOP_N] for /funding (1–20, default 5)."""
-    if not args:
-        return DEFAULT_FUNDING_LIMIT
-    if len(args) > 1:
-        raise ValidationError("too many arguments")
-    tok = args[0].strip()
-    if not tok.isdigit():
-        raise ValidationError(f"unrecognized argument {args[0]!r}")
-    n = int(tok)
-    if not 1 <= n <= 20:
-        raise ValidationError("TOP_N must be between 1 and 20")
-    return n
+def _parse_funding_args(args: Sequence[str]) -> int:
+    """/funding [N] through the grammar (`grammar.FUNDING`): `10`, `top 10`, `top10`; 25 is the
+    top 20 (rule 6); other words are skipped. Never raises. Bare: top 5."""
+    return int(grammar.read(grammar.FUNDING, list(args)).value("count"))
 
 
 def _format_funding_reply(opps: list, limit: int) -> str:
@@ -929,10 +854,7 @@ def handle_funding(
     """On-demand scan_funding_arb (cross-venue). Per-call quota (like /scan): an
     exhausted user is asked to upgrade before the scan fires."""
     db.upsert_subscriber(chat_id, username, lang_code)
-    try:
-        limit = _parse_funding_args(list(args))
-    except ValidationError:
-        return _USAGE_FUNDING  # R6: self-contained friendly error (bare /funding = top 5)
+    limit = _parse_funding_args(args)
     state = get_quota_state(db, chat_id)
     if state.exhausted:
         # V2 CH1 R3 — still RETURNS a value (L2's `pull` rule), but the value is a
@@ -953,63 +875,17 @@ def handle_funding(
 # ── FEATURE-PARITY-CHANNELS-W1 CH4 — /scanwatch (scheduled scan digest → chat) ──
 
 
-def _parse_scanwatch_args(args: list[str]) -> tuple[int, str, str, str, str | None]:
-    """Positional-ish [RANK] [TOP_N] [TF] [EXCHANGE] [CADENCE]. Cadence values (1h/4h/1d)
-    are also valid timeframes, so the FIRST time-token is the TF and the SECOND is the
-    cadence. A RANK token (lens, forwarded raw) is recognized against the /capabilities
-    set — disjoint from TF/cadence/exchange/digits. Cadence defaults to
-    cadence_for_timeframe(tf); rank defaults None (→ 'oi')."""
-    top_n, timeframe, exchange, cadence = DEFAULT_SCAN_TOP_N, DEFAULT_SCAN_TF, DEFAULT_EXCHANGE, None
-    rank: str | None = None
-    seen_tf = False
-    for raw in args:
-        tok = raw.strip()
-        # TG-UNWATCH-BUTTONS-W1: /list prints "top 20 on BINGX", so accept that spelling back —
-        # a bare `top` is a filler word and `top20` is TOP_N. Never shadows a real lens token.
-        low = tok.lower()
-        if low.startswith("top") and low not in recognized_rank_tokens():
-            if low == "top":
-                continue
-            if low[3:].isdigit():
-                tok = low[3:]
-        if tok.isdigit():
-            n = int(tok)
-            if not 1 <= n <= 100:
-                raise ValidationError("TOP_N must be between 1 and 100")
-            top_n = n
-        elif tok.upper() in EXCHANGES:
-            exchange = tok.upper()
-        elif tok.lower() in TIMEFRAMES:
-            if not seen_tf:
-                # /scanwatch SCHEDULES a repeating alert, so the push set governs. Matching
-                # on TIMEFRAMES (not PUSH_TIMEFRAMES) is deliberate: it keeps `1m` recognised
-                # as a TIMEFRAME token so the validator can explain why it is refused, instead
-                # of it falling through to the generic unrecognised-token error.
-                timeframe = normalize_push_timeframe(tok)
-                seen_tf = True
-            elif is_valid_cadence(tok.lower()):
-                cadence = tok.lower()
-            else:
-                raise ValidationError(f"cadence must be one of 1h/4h/1d, got {raw!r}")
-        elif tok.lower() in recognized_rank_tokens():
-            rank = tok.lower()
-        else:
-            raise ValidationError(f"unrecognized argument {raw!r}. {rank_lens_help()}")
-    if cadence is None:
-        cadence = cadence_for_timeframe(timeframe)
-    return top_n, timeframe, exchange, cadence, rank
-
-
-def _scanwatch_usage(err: object) -> str:
-    return (
-        "Usage: /scanwatch [RANK] [TOP_N] [TF] [EXCH]\n"
-        "A standing scan — I re-check on your chosen timeframe and message only NEW BUY/SELL.\n"
-        "  /scanwatch              — top 20 by OI on BINANCE @ 15m (re-checked every 15m)\n"
-        "  /scanwatch nfr 4h       — most-negative funding @ 4h (crowded shorts), every 4h\n"
-        "  /scanwatch 1d BYBIT     — top 20 @ 1d on BYBIT, every 1d\n"
-        f"{rank_lens_help()}\n"
-        f"↳ {err}"
-    )
+def _parse_scanwatch_args(args: Sequence[str]) -> tuple[int, str, str, str, str | None]:
+    """/scanwatch [lens] [N] [TF] [EXCH] [every CADENCE] through the grammar (`grammar.SCANWATCH`).
+    /list prints "top 20 on BINGX", so that spelling reads back. A second timeframe is the cadence
+    as before (`4h 1h`), and so is `every 4h`. /scanwatch SCHEDULES a repeating alert, so a
+    timeframe outside the push set (1m) counts as missing, and so does a cadence outside 1h/4h/1d:
+    each takes its default. Never raises. Cadence defaults to cadence_for_timeframe(tf); rank to
+    None (→ 'oi')."""
+    got = grammar.read(grammar.SCANWATCH, list(args))
+    timeframe = str(got.value("timeframe"))
+    cadence = got.value("cadence") or cadence_for_timeframe(timeframe)
+    return int(got.value("count")), timeframe, str(got.value("exchange")), cadence, got.value("lens")
 
 
 def handle_scanwatch(
@@ -1017,10 +893,7 @@ def handle_scanwatch(
 ) -> str:
     """Create/update a scheduled scan-digest subscription (the alert-engine cron pushes it)."""
     db.upsert_subscriber(chat_id, username, lang_code)
-    try:
-        top_n, timeframe, exchange, cadence, rank = _parse_scanwatch_args(list(args))
-    except ValidationError as e:
-        return _scanwatch_usage(e)
+    top_n, timeframe, exchange, cadence, rank = _parse_scanwatch_args(args)
     rank_by = rank or "oi"
     inserted = db.add_scan_watch(chat_id, top_n, timeframe, exchange, cadence, rank_by)
     if inserted:
@@ -1043,25 +916,41 @@ def handle_scanwatch(
     return card
 
 
+def read_unscanwatch(
+    args: Sequence[str],
+) -> tuple[tuple[int, str, str, str], remove_picker.ScanFilter]:
+    """One /unscanwatch line (`grammar.UNSCANWATCH`): the digest key it names, each part typed
+    or its default, and the filter of only the typed parts (empty = it named nothing)."""
+    got = grammar.read(grammar.UNSCANWATCH, list(args))
+    top_n, timeframe = int(got.value("count")), str(got.value("timeframe"))
+    exchange, rank_by = str(got.value("exchange")), str(got.value("lens") or "oi")
+    only = remove_picker.ScanFilter(
+        top_n=top_n if "count" in got.typed else None,
+        timeframe=timeframe if "timeframe" in got.typed else None,
+        exchange=exchange if "exchange" in got.typed else None,
+        rank_by=rank_by if "lens" in got.typed else None,
+    )
+    return (top_n, timeframe, exchange, rank_by), only
+
+
 def handle_unscanwatch(
-    db: Database, chat_id: int, username: str | None, lang_code: str | None, args: list[str]
-) -> str:
+    db: Database, chat_id: int, username: str | None, lang_code: str | None, args: Sequence[str]
+) -> str | remove_picker.Picker:
     """Remove a scheduled scan-digest subscription (matched by TOP_N/TF/EXCHANGE/lens) — the TYPED
     path. TG-UNWATCH-BUTTONS-W1: a bare /unscanwatch never reaches here; the adapter opens the
-    tap-to-remove picker instead, because the all-defaults key silently missed every other row."""
+    tap-to-remove picker instead, because the all-defaults key silently missed every other row.
+    TG-FORGIVING-W1: the words read through the grammar (`grammar.UNSCANWATCH`), and a miss opens
+    the same picker, showing only the digests that match what was typed."""
     db.upsert_subscriber(chat_id, username, lang_code)
-    try:
-        top_n, timeframe, exchange, _, rank = _parse_scanwatch_args(list(args))
-    except ValidationError as e:
-        return _scanwatch_usage(e)
-    rank_by = rank or "oi"
-    removed = db.remove_scan_watch(chat_id, top_n, timeframe, exchange, rank_by)
+    (top_n, timeframe, exchange, rank_by), only = read_unscanwatch(args)
+    if not only:  # nothing readable: the same picker a bare /unscanwatch opens
+        return remove_picker.scan_picker(db, chat_id)
     lens = "" if rank_by == "oi" else f" [{rank_label(rank_by)}]"
-    if removed:
+    if db.remove_scan_watch(chat_id, top_n, timeframe, exchange, rank_by):
         return f"Removed scan digest — top {top_n} on {exchange} @ {timeframe}{lens}."
-    return (
-        f"No scan digest found for top {top_n} on {exchange} @ {timeframe}{lens}. "
-        "Send /unscanwatch on its own to pick one from your list."
+    return remove_picker.scan_picker(
+        db, chat_id, only=only,
+        notice_if_none=f"No scan digest found for top {top_n} on {exchange} @ {timeframe}{lens}.",
     )
 
 
@@ -1095,33 +984,81 @@ def handle_watch(
     args: Sequence[str],
 ) -> BatchReply:
     """TG-BATCH-WATCHLIST-W1: bulk-capable /watch. Each of COINS / TFS /
-    EXCHANGES may be a single token, a comma-list, or ``all``. Returns a
+    EXCHANGES may be a single token, a list, or ``all``. Returns a
     ``BatchReply`` — if ``.confirm`` is set the async wrapper shows a
     confirmation keyboard (large expansion or `all` coins) instead of
     committing. The cap is GONE; server safety lives in the C2 fetch budget.
+
+    TG-FORGIVING-W1: the words read through the grammar (`grammar.WATCH`) in any order; the
+    exchange and alert type are typed or default. A line missing its coin or its timeframe (or
+    naming only one the push schedule cannot serve) is not refused: the reply carries ``.ask``
+    and its text is the watch wizard's prompt for what is missing (rule 5).
     """
     db.upsert_subscriber(chat_id, username, lang_code)
 
-    if not args:  # TG-COPY-DEFAULTS-VENUES-W1 (R8): bare /watch → BTC 1h Binance calls
-        args = ["BTC", "1h", DEFAULT_EXCHANGE, DEFAULT_ALERT_TYPE]
-    if len(args) < 2:
-        return BatchReply(messages.usage_watch_message())
-    if len(args) > 4:
-        return BatchReply("Too many arguments. " + messages.usage_watch_message())
+    spec = read_watch(args, check.watched_coins(db, chat_id))
+    if spec.needs_coin:
+        return BatchReply(messages.WATCH_COIN_PROMPT, ask=spec)
+    if spec.needs_timeframe:
+        return BatchReply(messages.watch_tf_prompt(spec.coin_label), ask=spec)
+    return watch_spec(db, chat_id, spec)
 
-    coins_raw = args[0]
-    tfs_raw = args[1]
-    exch_raw = args[2] if len(args) >= 3 else DEFAULT_EXCHANGE
-    type_raw = args[3] if len(args) >= 4 else None
 
-    try:
-        alert_type = normalize_alert_type(type_raw)
-    except ValidationError as e:
-        return BatchReply(f"❌ {e}")
+def read_watch(args: Sequence[str], known: Sequence[str] = ()) -> WatchSpec:
+    """One /watch line, read (`grammar.WATCH`). Bare: BTC 1h Binance calls (TG-COPY-DEFAULTS-
+    VENUES-W1 R8, unchanged). ``known``: the coins the chat watches (G6, no coin list)."""
+    if not args:
+        return WatchSpec(coins=["BTC"], tfs=["1h"])
+    got = grammar.read(grammar.WATCH, list(args), coins=_coin_list, known=known)
+    return WatchSpec(
+        coins=None if "coin" not in got.typed else list(got.value("coin")),
+        tfs=None if "timeframe" not in got.typed else list(got.value("timeframe")),
+        exchanges=list(got.value("exchange")),
+        alert_type=str(got.value("alert_type")),
+        coins_is_all="coin" in got.all_of,
+        tfs_is_all="timeframe" in got.all_of,
+        exchanges_is_all="exchange" in got.all_of,
+    )
 
-    coins_is_all = batch.is_all(coins_raw)
-    universe = asset_universe.get_asset_universe() if coins_is_all else []
-    if coins_is_all and not universe:
+
+@dataclass
+class WatchSpec:
+    """One /watch, read: each dimension a list, or ``all`` (``*_is_all``). ``None`` = not yet
+    given — the watch wizard asks for it (TG-FORGIVING-W1 rule 5)."""
+
+    coins: list[str] | None
+    tfs: list[str] | None
+    exchanges: list[str] = field(default_factory=lambda: [DEFAULT_EXCHANGE])
+    alert_type: str = DEFAULT_ALERT_TYPE
+    coins_is_all: bool = False
+    tfs_is_all: bool = False
+    exchanges_is_all: bool = False
+
+    @property
+    def needs_coin(self) -> bool:
+        return not self.coins and not self.coins_is_all
+
+    @property
+    def needs_timeframe(self) -> bool:
+        return not self.tfs and not self.tfs_is_all
+
+    @property
+    def coin_label(self) -> str:
+        return batch.ALL_TOKEN if self.coins_is_all else ", ".join(self.coins or ())
+
+    def raw(self, dim: str) -> str:
+        """The pending spec's raw form of one dimension (`commit_watch_batch` re-parses it)."""
+        if getattr(self, f"{dim}_is_all"):
+            return batch.ALL_TOKEN
+        return ",".join(getattr(self, dim) or ())
+
+
+def watch_spec(db: Database, chat_id: int, spec: WatchSpec) -> BatchReply:
+    """Commit one complete /watch (typed, or finished in the wizard): expand, confirm a large or
+    `all`-coins batch, else preflight and insert."""
+    coins_raw, tfs_raw, exch_raw = spec.raw("coins"), spec.raw("tfs"), spec.raw("exchanges")
+    universe = asset_universe.get_asset_universe() if spec.coins_is_all else []
+    if spec.coins_is_all and not universe:
         return BatchReply(
             "⚠️ Couldn't load the asset list right now. Try specific coins, "
             "e.g. /watch BTC,ETH 1h."
@@ -1135,9 +1072,6 @@ def handle_watch(
         return BatchReply(f"❌ {e}")
 
     combos = batch.cartesian(coins, tfs, exchanges)
-    if not combos:
-        return BatchReply(messages.usage_watch_message())
-
     n_combos, n_coins, n_tfs, n_exch = len(combos), len(coins), len(tfs), len(exchanges)
 
     if batch.should_confirm(n_combos, coins_raw, _batch_threshold()):
@@ -1146,8 +1080,8 @@ def handle_watch(
             "coins_raw": coins_raw,
             "tfs_raw": tfs_raw,
             "exch_raw": exch_raw,
-            "alert_type": alert_type,
-            "coins_is_all": coins_is_all,
+            "alert_type": spec.alert_type,
+            "coins_is_all": spec.coins_is_all,
             "n_combos": n_combos,
             "n_coins": n_coins,
             "n_tfs": n_tfs,
@@ -1164,8 +1098,8 @@ def handle_watch(
 
     return BatchReply(
         _commit_watch_combos(
-            db, chat_id, combos, n_coins, n_tfs, n_exch, alert_type,
-            skip_preflight=coins_is_all,
+            db, chat_id, combos, n_coins, n_tfs, n_exch, spec.alert_type,
+            skip_preflight=spec.coins_is_all,
         )
     )
 
@@ -1209,35 +1143,56 @@ def handle_unwatch(
     username: str | None,
     lang_code: str | None,
     args: Sequence[str],
-) -> BatchReply:
+) -> BatchReply | remove_picker.Picker:
     """TG-BATCH-WATCHLIST-W1: bulk-capable /unwatch. Each dimension is either a
     specific token (filter) or ``all`` / omitted (wildcard — no filter). So
     ``/unwatch BTC all`` removes every BTC row; ``/unwatch all 1m`` removes
-    every 1m row; ``/unwatch BTC 4h`` removes BTC 4h on any exchange."""
+    every 1m row; ``/unwatch BTC 4h`` removes BTC 4h on any exchange.
+
+    TG-FORGIVING-W1 (rule 7): the words read through the grammar (`grammar.UNWATCH`), against
+    the coins this chat watches. A coin AND a timeframe (each typed or ``all``) remove; less —
+    ``/unwatch BTC`` — opens the tap-to-remove picker showing only the watches that match, and a
+    filter matching none opens the whole picker under "Nothing matched"."""
     db.upsert_subscriber(chat_id, username, lang_code)
 
-    if len(args) < 2:
-        return BatchReply(messages.usage_unwatch_message())
-    if len(args) > 3:
-        return BatchReply("Too many arguments. " + messages.usage_unwatch_message())
-
-    try:
-        coin = None if batch.is_all(args[0]) else normalize_coin(args[0])
-        # normalize_timeframe (the FULL on-demand set), NOT normalize_push_timeframe:
-        # REMOVAL must accept any timeframe that could ever have been added, or a retired
-        # push timeframe would strand its existing rows with no way to delete them.
-        timeframe = None if batch.is_all(args[1]) else normalize_timeframe(args[1])
-        if len(args) >= 3 and not batch.is_all(args[2]):
-            exchange: str | None = normalize_exchange(args[2])
-        else:
-            exchange = None  # omitted or `all` → wildcard
-    except ValidationError as e:
-        return BatchReply(f"❌ {e}")
-
-    removed = db.remove_watch_batch(
-        chat_id, coin=coin, timeframe=timeframe, exchange=exchange
+    removes, only = read_unwatch(args, watched_coins(db, chat_id))
+    if removes:
+        removed = db.remove_watch_batch(
+            chat_id, coin=only.coin, timeframe=only.timeframe, exchange=only.exchange
+        )
+        return BatchReply(messages.batch_unwatch_message(removed))
+    return remove_picker.watch_picker(
+        db, chat_id, only=only, notice_if_none=messages.batch_unwatch_message(0)
     )
-    return BatchReply(messages.batch_unwatch_message(removed))
+
+
+def read_unwatch(
+    args: Sequence[str], watched: Collection[str]
+) -> tuple[bool, remove_picker.WatchFilter]:
+    """One /unwatch line, read against the coins the chat watches (`grammar.UNWATCH`): (removes,
+    the watches it names — None = any). It removes when it names a coin AND a timeframe, each
+    typed or ``all``; otherwise the filter picks what the picker lists (rule 7)."""
+    got = grammar.read(grammar.UNWATCH, list(args), coins=watched)
+    coin = got.value("coin") if "coin" in got.typed else None
+    # TIMEFRAMES (the full on-demand set), NOT the push set: REMOVAL must accept any timeframe
+    # that could ever have been added, or a retired push timeframe would strand its rows.
+    timeframe = got.value("timeframe") if "timeframe" in got.typed else None
+    exchange = got.value("exchange") if "exchange" in got.typed else None
+    removes = bool((coin is not None or "coin" in got.all_of)
+                   and (timeframe is not None or "timeframe" in got.all_of))
+    return removes, remove_picker.WatchFilter(coin=coin, timeframe=timeframe, exchange=exchange)
+
+
+def notifications_choice(args: Sequence[str]) -> bool | None:
+    """/notifications: True = opt out (off / stop / mute), False = opt in (on / start / resume),
+    None = neither (the usage card). TG-FORGIVING-W1: the word may stand anywhere in the line."""
+    flag = grammar.read(grammar.NOTIFICATIONS, list(args)).value("toggle")
+    return None if flag is None else bool(flag)
+
+
+def watched_coins(db: Database, chat_id: int) -> frozenset[str]:
+    """Every coin this chat watches: the coin list /unwatch reads its words against."""
+    return frozenset(str(r["coin"]).upper() for r in db.list_watches(chat_id))
 
 
 def handle_unwatchall(
@@ -2039,15 +1994,10 @@ def register_handlers(app: Application, db: Database) -> None:
         chat_id, username, lang = _user_meta(update)
         _maybe_fire_first_command_event(db, chat_id)
         db.upsert_subscriber(chat_id, username, lang)
-        arg = ctx.args[0].lower() if ctx.args else ""
-        if arg in ("off", "stop", "mute"):
-            referral_client.set_notify_pref(chat_id, True)
-            await update.message.reply_text(referral.format_notifications_toggle(True, lang))
-        elif arg in ("on", "start", "resume"):
-            referral_client.set_notify_pref(chat_id, False)
-            await update.message.reply_text(referral.format_notifications_toggle(False, lang))
-        else:
-            await update.message.reply_text(referral.format_notifications_toggle(None, lang))
+        opt_out = notifications_choice(ctx.args or [])
+        if opt_out is not None:
+            referral_client.set_notify_pref(chat_id, opt_out)
+        await update.message.reply_text(referral.format_notifications_toggle(opt_out, lang))
 
     async def _scan(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
@@ -2078,6 +2028,9 @@ def register_handlers(app: Application, db: Database) -> None:
             await _send_picker(update.message, remove_picker.scan_picker(db, chat_id))
             return
         reply = handle_unscanwatch(db, chat_id, username, lang, args)
+        if isinstance(reply, remove_picker.Picker):  # TG-FORGIVING-W1: a miss lists what matches
+            await _send_picker(update.message, reply)
+            return
         await update.message.reply_text(reply, disable_web_page_preview=True)
 
     async def _unscanwatchall(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2190,38 +2143,77 @@ def register_handlers(app: Application, db: Database) -> None:
         reply = handle_funding(db, chat_id, username, lang, args)
         await send_reply(update.message, reply)
 
-    async def _watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    def _batch_confirm_kb(reply: BatchReply, ctx: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+        """Stash the pending spec under a short token; the callback re-reads it from
+        ctx.user_data (per-user) and commits the chosen action."""
+        assert reply.pending is not None
+        token = secrets.token_urlsafe(6)
+        if ctx.user_data is not None:
+            ctx.user_data[token] = reply.pending
+        rows = [
+            [InlineKeyboardButton(
+                messages.batch_btn_add_all(reply.combos), callback_data=f"bw:add:{token}"
+            )]
+        ]
+        if reply.pending.get("coins_is_all"):
+            # Top-N clamp only makes sense when COINS == all (it narrows coins).
+            rows.append([InlineKeyboardButton(
+                messages.batch_btn_top_n(batch.DEFAULT_TOP_N), callback_data=f"bw:top:{token}"
+            )])
+        rows.append([InlineKeyboardButton(
+            messages.BATCH_BTN_CANCEL, callback_data=f"bw:cancel:{token}"
+        )])
+        return InlineKeyboardMarkup(rows)
+
+    async def _watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> wizard.WatchAsk | None:
+        """The typed /watch. TG-FORGIVING-W1 (rule 5): a line missing its coin or timeframe
+        sends nothing here and returns the ask — the watch wizard (its caller) shows the prompt
+        and finishes the watch with what was typed."""
         if update.message is None:
-            return
+            return None
         chat_id, username, lang = _user_meta(update)
         _maybe_fire_first_command_event(db, chat_id)
         args = ctx.args or []
         reply = handle_watch(db, chat_id, username, lang, args)
+        if reply.ask is not None:
+            return wizard.WatchAsk(
+                text=str(reply), spec=reply.ask,
+                needs_coin=reply.ask.needs_coin, needs_timeframe=reply.ask.needs_timeframe,
+            )
         if reply.confirm and reply.pending is not None:
-            # Stash the pending spec under a short token; the callback re-reads
-            # it from ctx.user_data (per-user) and commits the chosen action.
-            token = secrets.token_urlsafe(6)
-            if ctx.user_data is not None:
-                ctx.user_data[token] = reply.pending
-            rows = [
-                [InlineKeyboardButton(
-                    messages.batch_btn_add_all(reply.combos), callback_data=f"bw:add:{token}"
-                )]
-            ]
-            if reply.pending.get("coins_is_all"):
-                # Top-N clamp only makes sense when COINS == all (it narrows coins).
-                rows.append([InlineKeyboardButton(
-                    messages.batch_btn_top_n(batch.DEFAULT_TOP_N), callback_data=f"bw:top:{token}"
-                )])
-            rows.append([InlineKeyboardButton(
-                messages.BATCH_BTN_CANCEL, callback_data=f"bw:cancel:{token}"
-            )])
             await update.message.reply_text(
-                str(reply), reply_markup=InlineKeyboardMarkup(rows),
+                str(reply), reply_markup=_batch_confirm_kb(reply, ctx),
                 disable_web_page_preview=True,
             )
         else:
             await update.message.reply_text(str(reply), disable_web_page_preview=True)
+        return None
+
+    async def _finish_watch(
+        update: Update, ctx: ContextTypes.DEFAULT_TYPE, spec: object, coin: str | None,
+        timeframe: str | None,
+    ) -> None:
+        """TG-FORGIVING-W1 (rule 5): the tap that completes a partial /watch. Commits the typed
+        line with the tapped coin or timeframe — the same path a full typed /watch takes — and
+        shows its card (it states what was used) or its batch confirmation."""
+        assert isinstance(spec, WatchSpec)
+        if coin is not None:
+            spec = replace(spec, coins=[coin], coins_is_all=False)
+        if timeframe is not None:
+            spec = replace(spec, tfs=[timeframe], tfs_is_all=False)
+        chat_id = update.effective_user.id if update.effective_user else 0
+        reply = watch_spec(db, chat_id, spec)
+        markup = (
+            _batch_confirm_kb(reply, ctx) if reply.confirm and reply.pending is not None
+            else keyboards.confirm_followup_kb()
+        )
+        q = update.callback_query
+        if q is not None:
+            await q.edit_message_text(str(reply), reply_markup=markup, disable_web_page_preview=True)
+        elif update.message is not None:
+            await update.message.reply_text(
+                str(reply), reply_markup=markup, disable_web_page_preview=True
+            )
 
     async def _stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         """TG-STOP-PAUSE-W1 — pause every bot-initiated message for this chat."""
@@ -2308,6 +2300,9 @@ def register_handlers(app: Application, db: Database) -> None:
             await _send_picker(update.message, remove_picker.watch_picker(db, chat_id))
             return
         reply = handle_unwatch(db, chat_id, username, lang, args)
+        if isinstance(reply, remove_picker.Picker):  # TG-FORGIVING-W1 rule 7: a partial lists
+            await _send_picker(update.message, reply)
+            return
         await update.message.reply_text(reply, disable_web_page_preview=True)
 
     async def _list(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2426,6 +2421,7 @@ def register_handlers(app: Application, db: Database) -> None:
     app.add_handler(wizard.build_watch_conversation(
         db,
         typed_watch=_watch,
+        finish_watch=_finish_watch,
         commit_watch=lambda chat_id, coin, tf, exch, mode: _commit_watch_combos(
             db, chat_id, [(coin, tf, exch)], 1, 1, 1, mode, skip_preflight=True
         ),
