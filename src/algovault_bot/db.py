@@ -1932,16 +1932,22 @@ class Database:
             )
 
     def get_active_chat_ids(self) -> list[int]:
-        """Every REACHABLE subscriber's chat_id (excludes bot-blocked).
+        """Every REACHABLE subscriber's chat_id (excludes bot-blocked and /stop-paused).
 
         BOT-QUOTA-REFUSAL-SEAM-W1: the iteration set for ``quota.count_walled_now``.
         Deliberately returns ids only — the caller projects each one through
         ``evaluate_delivery`` so the walled count derives from the SAME decision
         the seam enforces, never from a second ``alert_count >= 100`` in SQL.
+
+        TG-STOP-PAUSE-W1 (review 1): the PUSH cohort — a paused chat leaves it where a blocked
+        one already does. A chat walled while paused is never told by design (`outbound` refuses
+        the notice), and `walled_silent > 0` means a seam defect to the digest and the signal-MCP
+        TG line; counting it there would make a correct pause read as a broken seam.
         """
         with self._cursor() as cur:
             cur.execute(
-                "SELECT chat_id FROM subscribers WHERE bot_blocked_at IS NULL"
+                "SELECT chat_id FROM subscribers "
+                "WHERE bot_blocked_at IS NULL AND paused_at IS NULL"
             )
             return [int(r[0]) for r in cur.fetchall()]
 

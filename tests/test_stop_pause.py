@@ -652,6 +652,8 @@ def test_lane_referral_mixed_paused_and_running_keeps_todays_path(
     res = referral["drain"](db_path=tmp_db.path)
     assert dm_bot.to(74) == [] and len(dm_bot.to(75)) == 1
     assert referral["marked"] == [12] and res["sent"] == 1 and res["skipped_paused"] == 0
+    # review 1 LOW 2: the paused chat is a pause, never a delivery failure
+    assert res["failed"] == 0 and res["paused_chats"] == 1
 
 
 def test_lane_referral_dry_run_marks_nothing(
@@ -673,6 +675,22 @@ def test_lane_referral_seam_alone_holds_a_chat_paused_after_the_check(
     monkeypatch.setattr(outbound, "is_paused", lambda _db, _cid: False)
     referral["drain"](db_path=tmp_db.path)
     assert dm_bot.calls == [] and referral["marked"] == []
+
+
+def test_a_chat_walled_while_paused_is_neither_walled_nor_silent(tmp_db: Database) -> None:
+    """Review 1 MEDIUM 1. `walled_silent > 0` means a seam defect to the operator digest and the
+    signal-MCP TG line. A chat walled while paused is never told by design, so it leaves the
+    walled cohort where a blocked chat already does — and counts again once resumed."""
+    from algovault_bot.quota import count_walled_now
+
+    _paused(tmp_db, 78)
+    _wall(tmp_db, 78)
+    tmp_db.upsert_subscriber(79, "u", "en")
+    _wall(tmp_db, 79)
+    assert count_walled_now(tmp_db) == (1, 1, 0), "only the running walled chat counts"
+
+    tmp_db.resume_chat(78)
+    assert count_walled_now(tmp_db) == (2, 2, 0)
 
 
 def test_lane_first_watch_nudge(tmp_db: Database, dm_bot: RecordingBot) -> None:

@@ -30,6 +30,7 @@ def drain_referral_notifications(db_path: str = DEFAULT_DB_PATH, dry_run: bool =
     sent = 0
     skipped_uncached = 0
     skipped_paused = 0
+    paused_chats = 0
     failed = 0
     for n in pending:
         nid = n.get("id")
@@ -59,6 +60,12 @@ def drain_referral_notifications(db_path: str = DEFAULT_DB_PATH, dry_run: bool =
             continue
         ok_any = False
         for chat_id in chat_ids:
+            # TG-STOP-PAUSE-W1 (review 1) — a code shared by paused and running chats: the paused
+            # one is skipped and counted as a pause, never as a delivery failure. A read error
+            # reads "not paused" and keeps today's path (the seam then refuses fail-closed).
+            if outbound.is_paused(db, chat_id):
+                paused_chats += 1
+                continue
             row = db.get_subscriber(chat_id)
             lang = row["lang_code"] if row is not None and "lang_code" in row.keys() else None
             body = referral.format_notification(event, payload, lang)
@@ -77,7 +84,7 @@ def drain_referral_notifications(db_path: str = DEFAULT_DB_PATH, dry_run: bool =
             sent += 1
     result = {
         "pending": len(pending), "sent": sent, "skipped_uncached": skipped_uncached,
-        "skipped_paused": skipped_paused, "failed": failed,
+        "skipped_paused": skipped_paused, "paused_chats": paused_chats, "failed": failed,
     }
     log.info('{"event":"referral_drain","result":%s}', result)
     return result
