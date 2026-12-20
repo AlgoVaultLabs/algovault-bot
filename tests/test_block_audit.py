@@ -116,6 +116,21 @@ def test_counts_on_the_fixture(tmp_db: Database, capsys: pytest.CaptureFixture[s
     assert tuple(got["hours_since_start"]) == HOURS_SINCE_START_BUCKETS
 
 
+def test_detected_new_counts_private_chats_only(
+    tmp_db: Database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A group (negative chat id) is never reported by `my_chat_member` in a private chat, so it
+    can never have a moment: counting it would let groups alone push the read toward FAIL."""
+    GROUP = -731_908
+    _subscriber(tmp_db, GROUP, "2026-12-20 05:30:00", "2026-12-20T06:10:00+00:00")
+    _subscriber(tmp_db, B, "2026-12-20 05:30:00", "2026-12-20T06:10:00+00:00")
+    rc, out = _main(capsys, "--db", tmp_db.path, "--since", SINCE)
+    assert rc == 0, out
+    got = json.loads(out.split("\n")[0])
+    assert (got["detected_new"], got["detected_new_with_moment"]) == (1, 0)
+    assert str(abs(GROUP)) not in out
+
+
 def test_no_fixture_id_or_row_reaches_stdout(
     tmp_db: Database, capsys: pytest.CaptureFixture[str]
 ) -> None:

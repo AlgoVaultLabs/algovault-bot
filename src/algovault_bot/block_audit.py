@@ -24,11 +24,14 @@ or, when anything could not be read (no DB, no table, a bound it cannot parse, a
 The token is always the last line. A zero is a PASS: whether zero is bad is the reader's question.
 
 The context counts come from `db.summarize_chat_member_events` — THE one derivation the operator
-digest line reads too. `detected_new` is this auditor's own: chats that STARTED at or after the
-bound and that a later send then found blocked (`subscribers.bot_blocked_at`, detection time) at
-or after it; `detected_new_with_moment` is those for which Telegram's own report of the block is
-recorded at or before that detection. A detected block with no reported moment is what a dark
-handler looks like.
+digest line reads too. `detected_new` is this auditor's own: PRIVATE chats (`chat_id > 0`, the
+only population `chat_member_events` can hold — a group is never reported there) that STARTED at
+or after the bound and that a later send then found blocked (`subscribers.bot_blocked_at`,
+detection time) at or after it; `detected_new_with_moment` is those for which Telegram's own
+report of the block is recorded at or before that detection. A detected block with no reported
+moment is what a dark handler looks like. A deactivated account still counts: a failed send cannot
+tell "deactivated" from "blocked", and Telegram reports no block for it, so it can only ever add to
+`detected_new` without a moment.
 """
 
 from __future__ import annotations
@@ -51,7 +54,8 @@ _DETECTED_NEW_SQL: Final = (
     "   WHERE e.chat_id = s.chat_id AND e.event = 'blocked'"
     "   AND julianday(e.event_at) <= julianday(s.bot_blocked_at))), 0)"
     " FROM subscribers s"
-    " WHERE julianday(s.created_at) >= julianday(:since)"
+    " WHERE s.chat_id > 0"
+    " AND julianday(s.created_at) >= julianday(:since)"
     " AND s.bot_blocked_at IS NOT NULL"
     " AND julianday(s.bot_blocked_at) >= julianday(:since)"
 )
