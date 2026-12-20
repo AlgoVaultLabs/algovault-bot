@@ -40,7 +40,7 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src" / "algovault_bot"
 
 #: One live answer (BTC long $1,000, 2026-12-20 08:50 UTC, through the Algovault connector),
-#: trimmed to the fields the bot reads plus two it must ignore (`regime`, `ledger`).
+#: trimmed to the fields the bot reads plus one it must ignore (`ledger`).
 LIVE_ANSWER: dict[str, Any] = {
     "coin": "BTC", "side": "long", "size_usd": 1000, "hold_hours": 8, "timeframe": "4h",
     "decision": "GO",
@@ -75,8 +75,15 @@ LIVE_ANSWER: dict[str, Any] = {
 COPY = CheckCopy(
     checking=lambda req: f"checking {req.coin} {req.side}",
     answer=lambda req, res: (f"answer {res.decision}", None),
+    numbers=lambda req, res: (f"numbers {res.decision}", None),
     failed="failed",
+    unknown_coin=lambda req: (f"unknown {req.coin}", None),
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_check_state() -> None:
+    check.reset_state()
 
 
 def _check_rows(db: Database, chat_id: int) -> int:
@@ -202,12 +209,18 @@ def test_the_call_times_out_at_20_seconds(monkeypatch: pytest.MonkeyPatch) -> No
     assert took < 0.4, "the timeout must not wait for the worker thread"
 
 
-def test_the_result_model_takes_only_the_six_fields() -> None:
+def test_the_result_model_takes_only_the_nine_fields() -> None:
+    # 2.1's six, plus hold_hours, timeframe and regime (ruling Q3): copy v3 renders the hold and
+    # the regime, and a sentence the tool may reword is no source. Venues still come only from
+    # best_venue and venues.
     res = check.read_answer(LIVE_ANSWER)
     assert isinstance(res, CheckResult)
     assert {f for f in CheckResult.__dataclass_fields__} == {
         "decision", "reasons", "rules", "best_venue", "calc", "venues",
+        "hold_hours", "timeframe", "regime",
     }
+    assert (res.hold_hours, res.timeframe) == (8.0, "4h")
+    assert res.regime == {"label": "RANGING", "confidence": 30, "timeframe": "4h"}
     assert res.decision == "GO"
     assert res.best_venue == LIVE_ANSWER["best_venue"]
     assert [v["exchange"] for v in res.venues] == ["BINANCE", "BYBIT", "OKX", "BITGET"]
@@ -289,7 +302,7 @@ def test_IC2_the_row_goes_through_the_one_recorder(
 
 @pytest.mark.parametrize("tool", [
     _Tool(raises=RuntimeError("HTTP 502 from MCP server")),
-    _Tool({"error": "coin_not_listed", "code": "coin_not_listed"}),
+    _Tool({"error": "upstream_unavailable", "code": "upstream_unavailable"}),
     _Tool({"_raw_text": "not json"}),
 ], ids=["call-failed", "tool-error", "malformed"])
 def test_IC3_a_failed_check_writes_no_row_and_says_so(
@@ -301,6 +314,17 @@ def test_IC3_a_failed_check_writes_no_row_and_says_so(
     assert screen.edits == [("failed", None)]
     assert _check_rows(tmp_db, 4107) == 0
     assert get_quota_state(tmp_db, 4107).used == 0
+
+
+def test_IC3_an_unknown_coin_asks_for_the_coin_and_writes_no_row(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_db.upsert_subscriber(4120, "u", "en")
+    tool = _Tool({"error": "coin_not_listed", "code": "coin_not_listed", "coin": "DOGEE"})
+    ok, screen = _run(tmp_db, 4120, monkeypatch, tool, req=CheckRequest("DOGEE", "long"))
+    assert ok is False
+    assert screen.edits == [("unknown DOGEE", None)]
+    assert _check_rows(tmp_db, 4120) == 0 and get_quota_state(tmp_db, 4120).used == 0
 
 
 def test_IC3_a_timed_out_check_writes_no_row(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -496,3 +520,726 @@ def test_the_fallback_snapshot_agrees_with_the_registry_row() -> None:
     assert row["channels"]["bot"] is True
     assert "pre_trade_check" in cap.bot_flagged_tools(snap)
     assert "check" in cap.derive_commands(snap)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# CH3 — Mr.1's words and buttons (vault `Prompt/ARC-TG-CHECK-copy-T3.md`, v3, approved P3)
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+from telegram import (  # noqa: E402 — the CH3 block keeps its own imports beside its tests
+    BotCommandScopeAllPrivateChats,
+    Chat,
+    ForceReply,
+    Update,
+    User,
+)
+from telegram.ext import CommandHandler, MessageHandler  # noqa: E402
+
+from algovault_bot import handlers, messages  # noqa: E402
+from algovault_bot.check import Draft, decode, encode, parse_line, parse_value  # noqa: E402
+
+#: Every user-facing string of copy v3, byte for byte as the copy file has it.
+COPY_V3 = {
+    "menu": "Check a trade before you place it: GO, CAUTION or WAIT",
+    "help": "✅ /check BTC long                 GO, CAUTION or WAIT before you trade "
+            "(or send /check and tap)",
+    "start": "✅ Check a trade first → /check BTC long",
+    "which_coin": "✅ Which coin? Tap one, or type /check DOGE long",
+    "unknown_coin": "I couldn't find DOGEE. Which coin?",
+    "which_side": "BTC: long or short?",
+    "long": "🟢 Long",
+    "short": "🔴 Short",
+    "checking": "⏳ Checking BTC long…",
+    "answer": (
+        "✅ GO — BTC long, $1,000 order, 8h hold\n"
+        "No rule failed.\n"
+        "\n"
+        "💸 Cheapest: OKX, $1.03 in fees and funding (10.3 bps)\n"
+        "🎯 To break even, be right 55% of the time\n"
+        "💰 Funding over 8h: 0.32 bps (limit 10)\n"
+        "📊 4h regime: RANGING (confidence 30)"
+    ),
+    "buttons": [
+        ["$100", "$1,000 ✓", "$10,000", "Others"],
+        ["No leverage ✓", "5x", "10x", "20x", "Others"],
+        ["Stop 1%", "Stop 2%", "Stop 5%", "Others"],
+        ["📋 All the numbers"],
+    ],
+    "fill_size": "Fill $...",
+    "fill_leverage": "Fill ..x",
+    "fill_stop": "Fill Stop .. %",
+    "caution": "⚠️ CAUTION —",
+    "wait": "🛑 WAIT —",
+    "failed": "⌛ I couldn't finish that check. Try again in a minute.",
+    "group": "🔒 I answer /check in a private chat with me.",
+    "group_button": "Open private chat",
+}
+
+#: The copy's own example, as the tool would answer it: the answer must render the copy's block.
+COPY_EXAMPLE: dict[str, Any] = {
+    **LIVE_ANSWER,
+    "best_venue": {"exchange": "OKX", "est_cost_bps": 10.3, "est_cost_usd": 1.03},
+    "calc": {"accuracy_needed_pct": 55, "expected_move_pct": 0.9758},
+    "rules": [{"id": "maxFundingBps", "source": "default", "limit": 10, "value": 0.32,
+               "result": "pass", "detail": "Funding over the hold 0.32 bps is below 10 bps."}],
+}
+
+
+def _labels(kb: InlineKeyboardMarkup | None) -> list[list[str]]:
+    assert kb is not None
+    return [[b.text for b in row] for row in kb.inline_keyboard]
+
+
+def _datas(kb: InlineKeyboardMarkup | None) -> list[str]:
+    assert kb is not None
+    return [b.callback_data for row in kb.inline_keyboard for b in row if b.callback_data]
+
+
+# ── 3.2 every string byte-exact ────────────────────────────────────────────────
+
+
+def test_every_string_is_the_approved_bytes() -> None:
+    assert messages.CHECK_COMMAND_DESCRIPTION == COPY_V3["menu"]
+    assert messages.HELP_CHECK_LINE == COPY_V3["help"]
+    assert messages.WELCOME_CHECK_LINE == COPY_V3["start"]
+    assert messages.CHECK_WHICH_COIN == COPY_V3["which_coin"]
+    assert messages.check_unknown_coin("DOGEE") == COPY_V3["unknown_coin"]
+    assert messages.check_which_side("BTC") == COPY_V3["which_side"]
+    assert (messages.CHECK_LONG_BUTTON, messages.CHECK_SHORT_BUTTON) == (COPY_V3["long"], COPY_V3["short"])
+    assert messages.check_checking("BTC", "long") == COPY_V3["checking"]
+    assert messages.CHECK_FILL_SIZE == COPY_V3["fill_size"]
+    assert messages.CHECK_FILL_LEVERAGE == COPY_V3["fill_leverage"]
+    assert messages.CHECK_FILL_STOP == COPY_V3["fill_stop"]
+    assert messages.CHECK_FAILED == COPY_V3["failed"]
+    assert messages.CHECK_PRIVATE_ONLY == COPY_V3["group"]
+    assert keyboards.OPEN_PRIVATE_CHAT_LABEL == COPY_V3["group_button"]
+    assert messages.CHECK_NO_RULE_FAILED == "No rule failed."
+    # "I only check. I place no orders." was removed by Mr.1 (P2) and appears nowhere
+    assert "I place no orders" not in (SRC / "messages.py").read_text(encoding="utf-8")
+
+
+def test_the_answer_renders_the_copys_block_byte_for_byte() -> None:
+    res = check.read_answer(COPY_EXAMPLE)
+    assert isinstance(res, CheckResult)
+    assert check.render_answer(CheckRequest("BTC", "long"), res) == COPY_V3["answer"]
+
+
+def test_the_answer_from_a_live_reply() -> None:
+    res = check.read_answer(LIVE_ANSWER)
+    assert isinstance(res, CheckResult)
+    assert check.render_answer(CheckRequest("BTC", "long"), res) == (
+        "✅ GO — BTC long, $1,000 order, 8h hold\n"
+        "No rule failed.\n"
+        "\n"
+        "💸 Cheapest: OKX, $1.02 in fees and funding (10.2 bps)\n"
+        "🎯 To break even, be right 55% of the time\n"
+        "💰 Funding over 8h: 0.16 bps (limit 10)\n"
+        "📊 4h regime: RANGING (confidence 30)"
+    )
+
+
+def test_caution_and_wait_open_with_their_words_and_list_each_failed_rule_with_a_cross() -> None:
+    caution = {**LIVE_ANSWER, "decision": "CAUTION", "reasons": [
+        {"code": "FUNDING_COST_HIGH", "severity": "adjust",
+         "detail": "Funding on OKX costs this long about 12 bps over the 8h hold at the current rate."},
+        {"code": "NEXT_FUNDING_UNKNOWN", "severity": "info", "detail": "An info line, never shown."},
+    ]}
+    res = check.read_answer(caution)
+    assert isinstance(res, CheckResult)
+    text = check.render_answer(CheckRequest("BTC", "long", 5000, leverage=10, stop_pct=2), res)
+    lines = text.split("\n")
+    assert lines[0] == "⚠️ CAUTION — BTC long, $5,000 order, 10x, stop 2%, 8h hold"
+    assert lines[0].startswith(COPY_V3["caution"])
+    assert lines[1] == ("✗ Funding on OKX costs this long about 12 bps over the 8h hold at the "
+                        "current rate.")
+    assert "No rule failed." not in text and "info line" not in text
+    wait = {**LIVE_ANSWER, "decision": "WAIT", "best_venue": None, "reasons": [
+        {"code": "NO_TRADABLE_VENUE", "severity": "block", "detail": "No venue can take this long."},
+    ]}
+    res = check.read_answer(wait)
+    assert isinstance(res, CheckResult)
+    text = check.render_answer(CheckRequest("BTC", "long"), res)
+    assert text.startswith(COPY_V3["wait"] + " BTC long")
+    assert "✗ No venue can take this long." in text
+    assert "Cheapest" not in text  # no venue the tool did not return
+
+
+def test_all_the_numbers_lists_each_rule_each_venue_break_even_and_the_expected_move() -> None:
+    res = check.read_answer(LIVE_ANSWER)
+    assert isinstance(res, CheckResult)
+    assert check.render_numbers(CheckRequest("BTC", "long"), res) == (
+        "✅ GO — BTC long, $1,000 order, 8h hold\n"
+        "\n"
+        "· Send leverage and stopPct to check this rule.\n"
+        "✓ Funding over the hold 0.1587 bps is below the limit of 10 bps.\n"
+        "✓ The order is 0% of 24h volume, within the limit of 0.1% ($3,651,731 on OKX).\n"
+        "✓ The 4h regime is RANGING at confidence 30.\n"
+        "\n"
+        "💸 BINANCE: $1.09 in fees and funding (10.9 bps)\n"
+        "💸 BYBIT: $1.20 in fees and funding (12 bps)\n"
+        "💸 OKX: $1.02 in fees and funding (10.2 bps)\n"
+        "💸 BITGET: $1.30 in fees and funding (12.9 bps)\n"
+        "\n"
+        "🎯 To break even, be right 55% of the time\n"
+        "📈 Expected move over 8h: 0.98%"
+    )
+
+
+def test_the_answer_buttons_are_mr1s_layout_with_the_tick_on_what_is_in_use() -> None:
+    assert _labels(check.answer_kb(CheckRequest("BTC", "long"))) == COPY_V3["buttons"]
+    custom = check.answer_kb(CheckRequest("BTC", "long", 2500, leverage=3, stop_pct=1.5))
+    assert _labels(custom) == [
+        ["$100", "$1,000", "$10,000", "$2,500 ✓"],
+        ["No leverage", "5x", "10x", "20x", "3x ✓"],
+        ["Stop 1%", "Stop 2%", "Stop 5%", "Stop 1.5% ✓"],
+        ["📋 All the numbers"],
+    ]
+    preset = check.answer_kb(CheckRequest("BTC", "long", 10000, leverage=20, stop_pct=5))
+    assert _labels(preset)[:3] == [
+        ["$100", "$1,000", "$10,000 ✓", "Others"],
+        ["No leverage", "5x", "10x", "20x ✓", "Others"],
+        ["Stop 1%", "Stop 2%", "Stop 5% ✓", "Others"],
+    ]
+
+
+# ── the menu, /help and /start ────────────────────────────────────────────────
+
+
+def test_the_menu_entry_follows_call_in_private_chats_only() -> None:
+    private = [c.command for c in handlers.PRIVATE_COMMANDS]
+    default = [c.command for c in handlers.CURATED_COMMANDS]
+    assert len(private) == 17 and len(set(private)) == 17
+    assert private.index("check") == private.index("call") + 1
+    assert [c for c in private if c != "check"] == default
+    assert "check" not in default and len(default) == 16
+    by_name = {c.command: c.description for c in handlers.PRIVATE_COMMANDS}
+    assert by_name["check"] == COPY_V3["menu"]
+
+
+async def test_post_init_sets_the_private_menu_first_then_the_default(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[list, Any]] = []
+
+    async def _set(commands: list, scope: Any = None) -> None:
+        calls.append((commands, scope))
+
+    app = SimpleNamespace(bot=SimpleNamespace(set_my_commands=_set))
+    with caplog.at_level("INFO", logger="algovault_bot.handlers"):
+        await handlers.post_init(app)  # type: ignore[arg-type]
+    (first, s1), (second, s2) = calls
+    assert isinstance(s1, BotCommandScopeAllPrivateChats) and len(first) == 17
+    assert s2 is None and len(second) == 16
+    ok = [r.getMessage() for r in caplog.records if "set_my_commands_ok" in r.getMessage()]
+    assert '"n": 17' in ok[0] and '"n": 16' in ok[1]
+
+
+def test_the_help_line_is_the_first_under_check_right_now() -> None:
+    lines = messages.help_message(200, 100).split("\n")
+    assert lines[lines.index("━━ Check right now ━━") + 1] == COPY_V3["help"]
+    golden = (REPO / "tests" / "fixtures" / "allowance_copy" / "help_200_100.golden.txt").read_text(
+        encoding="utf-8"
+    )
+    assert COPY_V3["help"] + "\n" in golden
+
+
+def test_the_start_line_follows_the_call_line() -> None:
+    lines = messages.welcome_message(100, 100, 9.99, 10000).split("\n")
+    assert lines[lines.index("📈 Get one call now → /call ETH 1h") + 1] == COPY_V3["start"]
+
+
+# ── 3.2 the forgiving parser ────────────────────────────────────────────────────
+
+PARSER_TABLE: list[tuple[str, tuple[str | None, str | None, float, float | None]]] = [
+    ("BTC long", ("BTC", "long", 1000, None)),
+    ("long BTC", ("BTC", "long", 1000, None)),
+    ("btc LONG", ("BTC", "long", 1000, None)),
+    ("eth short", ("ETH", "short", 1000, None)),
+    ("SOL buy", ("SOL", "long", 1000, None)),
+    ("doge sell", ("DOGE", "short", 1000, None)),
+    ("BTC long 500", ("BTC", "long", 500, None)),
+    ("BTC long 2k", ("BTC", "long", 2000, None)),
+    ("BTC long $2,000", ("BTC", "long", 2000, None)),
+    ("BTC long 10x", ("BTC", "long", 1000, 10)),
+    ("10x 2.5k short eth", ("ETH", "short", 2500, 10)),
+    ("BTC long x20", ("BTC", "long", 1000, 20)),
+    ("BTC long 5 x", ("BTC", "long", 1000, 5)),
+    ("BTC lnog", ("BTC", "long", 1000, None)),        # typo: two letters swapped
+    ("BTC shrot", ("BTC", "short", 1000, None)),      # typo: two letters swapped
+    ("BTC shrt", ("BTC", "short", 1000, None)),       # typo: a letter dropped
+    ("BTC loong", ("BTC", "long", 1000, None)),       # typo: a letter added
+    ("BTC", ("BTC", None, 1000, None)),
+    ("long", (None, "long", 1000, None)),
+    ("", (None, None, 1000, None)),
+    ("BTCUSDT long", ("BTC", "long", 1000, None)),
+    ("$eth short", ("ETH", "short", 1000, None)),
+    ("pls check BTC long for 500 usd", ("BTC", "long", 500, None)),
+    ("BTC long 1h", ("BTC", "long", 1000, None)),     # a timeframe word is ignored
+    ("BTC long 500x", ("BTC", "long", 1000, None)),   # beyond the tool's 200x: ignored
+    ("BTC long 0", ("BTC", "long", 1000, None)),      # not an order size: ignored
+    ("BTC,long", ("BTC", "long", 1000, None)),
+    ("ETH short 2500 usd", ("ETH", "short", 2500, None)),
+]
+
+
+@pytest.mark.parametrize("line,want", PARSER_TABLE, ids=[t[0] or "<empty>" for t in PARSER_TABLE])
+def test_the_parser_is_forgiving(line: str, want: tuple) -> None:
+    got = parse_line(line.split())
+    assert (got.coin, got.side, got.size_usd, got.leverage) == want
+    assert got.stop_pct is None  # copy v3: no typed stop
+
+
+def test_the_parser_table_has_at_least_15_lines_with_typos() -> None:
+    assert len(PARSER_TABLE) >= 15
+    typos = {"BTC lnog", "BTC shrot", "BTC shrt", "BTC loong"}
+    assert typos <= {line for line, _ in PARSER_TABLE}
+
+
+@pytest.mark.parametrize("field,text,want", [
+    *[("size", t, 2500) for t in ("2500", "2,500", "$2,500", "2.5k", "2500 usd", "2500 USD")],
+    *[("leverage", t, 3) for t in ("3", "3x", "3X", "x3", "3 x")],
+    *[("stop", t, 1.5) for t in ("1.5", "1.5%", "1,5", "stop 1.5", "sl 1.5", "SL 1.5 please")],
+])
+def test_an_others_value_is_read_forgivingly(field: str, text: str, want: float) -> None:
+    assert parse_value(field, text) == want  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("field,text", [
+    ("size", "abc"), ("size", "0"), ("size", "200,000,000"), ("size", ""),
+    ("leverage", "0"), ("leverage", "500x"), ("leverage", "lots"),
+    ("stop", "60"), ("stop", "0"), ("stop", "none"),
+])
+def test_an_unreadable_or_out_of_range_value_is_none(field: str, text: str) -> None:
+    assert parse_value(field, text) is None  # type: ignore[arg-type]
+
+
+# ── 3.2 callback data, at Telegram's 64-byte maximum ──────────────────────────
+
+
+def test_every_button_fits_in_64_bytes_at_the_longest_coin_and_values() -> None:
+    longest = "A" * check.COIN_MAX_LEN
+    req = CheckRequest(longest, "short", 99_999_999.99, leverage=199.99, stop_pct=49.99)
+    datas = _datas(check.answer_kb(req))
+    datas += _datas(check.side_kb(Draft(longest, None, 99_999_999.99, 199.99, 49.99)))
+    datas += [check.encode(a, req.draft()) for a in ("c", "r", "oz", "ox", "op", "n")]
+    assert datas and max(len(d.encode()) for d in datas) <= check.CALLBACK_MAX_BYTES == 64
+    for d in datas:
+        assert re.match(check.CALLBACK_PATTERN, d)
+        if d != "chk:k":
+            assert decode(d) is not None, d
+
+
+def test_the_callback_data_round_trips_and_refuses_what_it_did_not_mint() -> None:
+    draft = Draft("BTC", "long", 2500, 3, 1.5)
+    assert decode(encode("r", draft)) == ("r", draft)
+    assert decode(encode("c", Draft("ETH"))) == ("c", Draft("ETH"))
+    for forged in ("chk:r:BTC:l:0:0:0", "chk:r:BTC:l:1000:500:0", "chk:r:BTC:l:1000:0:60",
+                   "chk:zz:BTC:l:1000:0:0", "chk:r:B C:l:1000:0:0", "chk:r:BTC:q:1000:0:0",
+                   "chk:r:BTC:l:1000:0", "plans:monthly:tg_check", None):
+        assert decode(forged) is None, forged
+
+
+# ── the flows, through the registered handlers ────────────────────────────────
+
+
+class _World:
+    """One Telegram chat history: every message by id, and the bot's own edit-by-id."""
+
+    def __init__(self) -> None:
+        self.msgs: dict[int, _Msg] = {}
+        self._next = 100
+        self.bot = SimpleNamespace(edit_message_text=self._bot_edit)
+
+    def new_id(self) -> int:
+        self._next += 1
+        return self._next
+
+    async def _bot_edit(self, text: str, chat_id: int, message_id: int,
+                        reply_markup: Any = None, **_k: Any) -> None:
+        m = self.msgs[message_id]
+        assert m.chat.id == chat_id
+        await m.edit_text(text, reply_markup=reply_markup)
+
+    def said(self, chat_id: int, text: str, *, chat_type: str = "private",
+             reply_to: _Msg | None = None) -> _Msg:
+        return _Msg(self, chat_id, text, from_bot=False, chat_type=chat_type, reply_to=reply_to)
+
+    def bot_msgs(self, chat_id: int) -> list[_Msg]:
+        return [m for m in self.msgs.values() if m.chat.id == chat_id and m.from_user.is_bot]
+
+
+class _Msg:
+    def __init__(self, world: _World, chat_id: int, text: str, *, from_bot: bool, chat_type: str,
+                 reply_to: _Msg | None = None, markup: Any = None) -> None:
+        self.world, self.message_id = world, world.new_id()
+        world.msgs[self.message_id] = self
+        self.chat = SimpleNamespace(id=chat_id, type=chat_type)
+        self.from_user = SimpleNamespace(id=0 if from_bot else chat_id, is_bot=from_bot,
+                                         username="u", language_code="en")
+        self.text, self.reply_to_message, self.markup = text, reply_to, markup
+        self.edits: list[str] = []
+
+    async def reply_text(self, text: str, reply_markup: Any = None, **_k: Any) -> _Msg:
+        return _Msg(self.world, self.chat.id, text, from_bot=True, chat_type=self.chat.type,
+                    reply_to=self, markup=reply_markup)
+
+    async def edit_text(self, text: str, reply_markup: Any = None, **_k: Any) -> None:
+        self.text, self.markup = text, reply_markup
+        self.edits.append(text)
+
+
+class _Q:
+    def __init__(self, msg: _Msg, data: str) -> None:
+        self.message, self.data = msg, data
+        self.from_user = SimpleNamespace(id=msg.chat.id, username="u", language_code="en")
+
+    async def answer(self, *a: Any, **k: Any) -> None:
+        return None
+
+    async def edit_message_text(self, text: str, reply_markup: Any = None, **_k: Any) -> None:
+        await self.message.edit_text(text, reply_markup=reply_markup)
+
+
+class _App:
+    def __init__(self) -> None:
+        self.captured: list[tuple[Any, int]] = []
+
+    def add_handler(self, handler: Any, group: int = 0) -> None:
+        self.captured.append((handler, group))
+
+
+class _Bot:
+    """The registered handlers, driven the way Telegram would."""
+
+    def __init__(self, db: Database, world: _World) -> None:
+        app = _App()
+        register_handlers(app, db)  # type: ignore[arg-type]
+        self.handlers = app.captured
+        self.db, self.world = db, world
+
+    def _ctx(self, args: list[str]) -> SimpleNamespace:
+        return SimpleNamespace(args=args, bot=self.world.bot)
+
+    def _command(self, name: str) -> Any:
+        (h,) = [h for h, _ in self.handlers if isinstance(h, CommandHandler) and name in h.commands]
+        return h
+
+    async def say(self, chat_id: int, line: str, *, chat_type: str = "private") -> _Msg:
+        msg = self.world.said(chat_id, line, chat_type=chat_type)
+        cmd, *args = line.split()
+        upd = SimpleNamespace(message=msg, effective_chat=msg.chat, effective_user=msg.from_user,
+                              callback_query=None)
+        await self._command(cmd.lstrip("/")).callback(upd, self._ctx(args))
+        return msg
+
+    async def tap(self, msg: _Msg, label: str, *, row: int | None = None) -> None:
+        rows = msg.markup.inline_keyboard if row is None else [msg.markup.inline_keyboard[row]]
+        (data,) = [b.callback_data for r in rows for b in r if b.text == label]
+        (h,) = [h for h, _ in self.handlers if isinstance(h, CallbackQueryHandler)
+                and h.pattern is not None and h.pattern.match(data)]
+        upd = SimpleNamespace(callback_query=_Q(msg, data), effective_chat=msg.chat,
+                              effective_user=msg.from_user, message=None)
+        await h.callback(upd, self._ctx([]))
+
+    async def reply(self, prompt: _Msg, text: str) -> _Msg:
+        msg = self.world.said(prompt.chat.id, text, reply_to=prompt)
+        (h,) = [h for h, _ in self.handlers if isinstance(h, MessageHandler)
+                and h.filters is check.PROMPT_REPLY]
+        upd = SimpleNamespace(message=msg, effective_chat=msg.chat, effective_user=msg.from_user,
+                              callback_query=None)
+        await h.callback(upd, self._ctx([]))
+        return msg
+
+
+@pytest.fixture()
+def bot(tmp_db: Database) -> _Bot:
+    return _Bot(tmp_db, _World())
+
+
+def _tool(monkeypatch: pytest.MonkeyPatch, answer: Any = None, **kw: Any) -> _Tool:
+    tool = _Tool(answer, **kw)
+    monkeypatch.setattr(check, "_mcp_factory", tool)
+    return tool
+
+
+def _last(bot: _Bot, chat_id: int) -> _Msg:
+    return bot.world.bot_msgs(chat_id)[-1]
+
+
+async def test_bare_check_asks_for_the_coin_with_three_coins_and_up_to_three_watched(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    tmp_db.upsert_subscriber(4130, "u", "en")
+    for coin in ("DOGE", "BTC", "PEPE", "WIF", "ARB"):
+        tmp_db.add_watch(4130, coin, "4h", "BINANCE", "calls")
+    await bot.say(4130, "/check")
+    prompt = _last(bot, 4130)
+    assert prompt.text == COPY_V3["which_coin"]
+    assert _labels(prompt.markup) == [["BTC", "ETH", "SOL"], ["DOGE", "PEPE", "WIF"]]
+    assert tool.calls == [] and _check_rows(tmp_db, 4130) == 0
+
+
+async def test_tap_a_coin_then_a_side_and_the_answer_follows(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4131, "/check")
+    prompt = _last(bot, 4131)
+    await bot.tap(prompt, "BTC")
+    assert prompt.text == COPY_V3["which_side"]
+    assert _labels(prompt.markup) == [[COPY_V3["long"], COPY_V3["short"]]]
+    assert tool.calls == [] and _check_rows(tmp_db, 4131) == 0  # picking uses no alert
+    await bot.tap(prompt, "🟢 Long")
+    assert COPY_V3["checking"] in prompt.edits
+    assert prompt.text.startswith("✅ GO — BTC long, $1,000 order, 8h hold")
+    assert _labels(prompt.markup) == COPY_V3["buttons"]
+    assert tool.calls == [("pre_trade_check", {"coin": "BTC", "side": "long", "sizeUsd": 1000})]
+    assert _check_rows(tmp_db, 4131) == 1
+
+
+async def test_a_typed_line_answers_straight_away(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4132, "/check btc LONG 2k 10x")
+    (answer,) = bot.world.bot_msgs(4132)
+    assert answer.text == "⏳ Checking BTC long…" or answer.edits  # shown first, then edited
+    assert answer.text.startswith("✅ GO — BTC long, $2,000 order, 10x, 8h hold")
+    assert tool.calls == [("pre_trade_check",
+                           {"coin": "BTC", "side": "long", "sizeUsd": 2000, "leverage": 10})]
+    assert _check_rows(tmp_db, 4132) == 1
+
+
+async def test_a_size_button_rechecks_in_place_and_uses_one_alert(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4133, "/check BTC long")
+    answer = _last(bot, 4133)
+    await bot.tap(answer, "$10,000")
+    assert len(bot.world.bot_msgs(4133)) == 1  # the same message, edited
+    assert tool.calls[-1][1] == {"coin": "BTC", "side": "long", "sizeUsd": 10000}
+    assert answer.text.startswith("✅ GO — BTC long, $10,000 order, 8h hold")
+    assert _labels(answer.markup)[0] == ["$100", "$1,000", "$10,000 ✓", "Others"]
+    assert _check_rows(tmp_db, 4133) == 2  # IC4: a delivered re-check is an answer
+
+
+async def test_the_button_in_use_does_nothing_and_the_stop_in_use_comes_off(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4134, "/check BTC long")
+    answer = _last(bot, 4134)
+    await bot.tap(answer, "$1,000 ✓")
+    await bot.tap(answer, "No leverage ✓")
+    assert len(tool.calls) == 1 and _check_rows(tmp_db, 4134) == 1
+    await bot.tap(answer, "Stop 2%")
+    assert tool.calls[-1][1]["stopPct"] == 2
+    await bot.tap(answer, "Stop 2% ✓")
+    assert "stopPct" not in tool.calls[-1][1]
+    assert _check_rows(tmp_db, 4134) == 3
+
+
+@pytest.mark.parametrize("row,prompt,typed,arg,want,label", [
+    (0, "Fill $...", "2.5k", "sizeUsd", 2500, "$2,500 ✓"),
+    (1, "Fill ..x", "3 x", "leverage", 3, "3x ✓"),
+    (2, "Fill Stop .. %", "sl 1,5", "stopPct", 1.5, "Stop 1.5% ✓"),
+], ids=["size", "leverage", "stop"])
+async def test_each_others_row_prompts_and_the_reply_rechecks_in_place(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+    row: int, prompt: str, typed: str, arg: str, want: float, label: str,
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4135, "/check BTC long")
+    answer = _last(bot, 4135)
+    assert answer.markup.inline_keyboard[row][-1].text == "Others"
+    await bot.tap(answer, "Others", row=row)
+    asked = _last(bot, 4135)
+    assert asked.text == prompt and isinstance(asked.markup, ForceReply)
+    assert tool.calls and len(tool.calls) == 1 and _check_rows(tmp_db, 4135) == 1  # a prompt: none
+    await bot.reply(asked, typed)
+    assert tool.calls[-1][1][arg] == want
+    assert label in [b for r in _labels(answer.markup) for b in r]
+    assert answer.text.startswith("✅ GO — BTC long")
+    assert _check_rows(tmp_db, 4135) == 2
+
+
+async def test_an_unreadable_reply_gets_the_same_prompt_again_with_no_new_words(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4136, "/check BTC long")
+    answer = _last(bot, 4136)
+    await bot.tap(answer, "Others", row=0)
+    asked = _last(bot, 4136)
+    await bot.reply(asked, "a lot")
+    again = _last(bot, 4136)
+    assert again is not asked and again.text == "Fill $..." and isinstance(again.markup, ForceReply)
+    await bot.reply(again, "500,000,000")  # above the tool's maximum
+    third = _last(bot, 4136)
+    assert third.text == "Fill $..."
+    assert len(tool.calls) == 1 and _check_rows(tmp_db, 4136) == 1
+    await bot.reply(third, "$750")
+    assert tool.calls[-1][1]["sizeUsd"] == 750 and answer.text.startswith("✅ GO — BTC long, $750 order")
+
+
+async def test_a_reply_reaches_the_check_its_prompt_belongs_to(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4137, "/check BTC long")
+    first = _last(bot, 4137)
+    await bot.say(4137, "/check ETH short")
+    second = _last(bot, 4137)
+    await bot.tap(first, "Others", row=0)
+    ask_first = _last(bot, 4137)
+    await bot.tap(second, "Others", row=0)
+    ask_second = _last(bot, 4137)
+    await bot.reply(ask_second, "300")
+    assert tool.calls[-1][1] == {"coin": "ETH", "side": "short", "sizeUsd": 300}
+    assert second.text.startswith("✅ GO — ETH short, $300 order")
+    assert first.text.startswith("✅ GO — BTC long, $1,000 order")
+    await bot.reply(ask_first, "2500")
+    assert tool.calls[-1][1] == {"coin": "BTC", "side": "long", "sizeUsd": 2500}
+    assert first.text.startswith("✅ GO — BTC long, $2,500 order")
+    assert second.text.startswith("✅ GO — ETH short, $300 order")
+
+
+async def test_a_reply_to_a_prompt_from_before_a_restart_says_try_again(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4138, "/check BTC long")
+    await bot.tap(_last(bot, 4138), "Others", row=0)
+    asked = _last(bot, 4138)
+    check.reset_state()  # a restart
+    await bot.reply(asked, "2500")
+    assert _last(bot, 4138).text == COPY_V3["failed"]
+    assert len(tool.calls) == 1 and _check_rows(tmp_db, 4138) == 1
+
+
+async def test_all_the_numbers_shows_the_same_answer_without_a_second_alert(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4139, "/check BTC long")
+    answer = _last(bot, 4139)
+    await bot.tap(answer, "📋 All the numbers")
+    res = check.read_answer(LIVE_ANSWER)
+    assert isinstance(res, CheckResult)
+    assert answer.text == check.render_numbers(CheckRequest("BTC", "long"), res)
+    assert _labels(answer.markup) == COPY_V3["buttons"]
+    assert len(tool.calls) == 1 and _check_rows(tmp_db, 4139) == 1
+    check.reset_state()  # after a restart the numbers need the tool again: one answer, one alert
+    await bot.tap(answer, "📋 All the numbers")
+    assert len(tool.calls) == 2 and _check_rows(tmp_db, 4139) == 2
+
+
+async def test_group_check_points_to_the_private_chat_and_meters_nothing(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(-4140, "/check BTC long", chat_type="supergroup")
+    (pointer,) = bot.world.bot_msgs(-4140)
+    assert pointer.text == COPY_V3["group"]
+    ((button,),) = pointer.markup.inline_keyboard
+    assert (button.text, button.url) == (
+        COPY_V3["group_button"], "https://t.me/algovaultofficialbot?start=check"
+    )
+    assert tool.calls == [] and _all_check_rows(tmp_db) == 0
+    assert tmp_db.get_subscriber(-4140) is None
+
+
+async def test_start_check_opens_the_coin_buttons_and_writes_no_source(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    await bot.say(4141, "/start check")
+    assert _last(bot, 4141).text == COPY_V3["which_coin"]
+    assert tmp_db.get_acquisition_source(4141) is None
+    assert tool.calls == [] and _check_rows(tmp_db, 4141) == 0
+
+
+async def test_a_walled_chat_gets_the_tg_check_wall_at_once(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch)
+    _exhaust(tmp_db, 4142)
+    for line in ("/check", "/check BTC long"):
+        await bot.say(4142, line)
+        wall = _last(bot, 4142)
+        assert wall.text == quota.build_refusal_text(tmp_db, 4142, get_quota_state(tmp_db, 4142)).text
+        _assert_tagged(wall.markup)
+    assert tool.calls == [] and _check_rows(tmp_db, 4142) == 0
+
+
+async def test_a_failed_check_says_try_again_and_uses_no_alert(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tool(monkeypatch, raises=RuntimeError("HTTP 502"))
+    await bot.say(4143, "/check BTC long")
+    assert _last(bot, 4143).text == COPY_V3["failed"]
+    assert _check_rows(tmp_db, 4143) == 0
+
+
+async def test_an_unknown_coin_asks_again_and_keeps_the_side(
+    bot: _Bot, tmp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = _tool(monkeypatch, {"error": "coin_not_listed", "code": "coin_not_listed"})
+    await bot.say(4144, "/check DOGEE long")
+    prompt = _last(bot, 4144)
+    assert prompt.text == COPY_V3["unknown_coin"]
+    assert _labels(prompt.markup)[0] == ["BTC", "ETH", "SOL"]
+    assert _check_rows(tmp_db, 4144) == 0
+    tool.answer = LIVE_ANSWER
+    await bot.tap(prompt, "BTC")  # the side typed first is kept: straight to the answer
+    assert tool.calls[-1][1] == {"coin": "BTC", "side": "long", "sizeUsd": 1000}
+    assert prompt.text.startswith("✅ GO — BTC long") and _check_rows(tmp_db, 4144) == 1
+
+
+# ── the reply handler: its filter, and its place before the wizards ────────────
+
+
+def _real_reply(text: str, to_text: str, *, chat_type: str = "private", bot: bool = True) -> Update:
+    from telegram import MessageEntity
+
+    chat = Chat(id=4150, type=chat_type)
+    prompt = Message(message_id=1, date=datetime.now(timezone.utc), chat=chat, text=to_text,
+                     from_user=User(id=9, first_name="AlgoVault", is_bot=bot))
+    entities = (
+        [MessageEntity(MessageEntity.BOT_COMMAND, 0, len(text.split()[0]))]
+        if text.startswith("/") else None
+    )
+    msg = Message(message_id=2, date=datetime.now(timezone.utc), chat=chat, text=text,
+                  from_user=User(id=4150, first_name="u", is_bot=False), reply_to_message=prompt,
+                  entities=entities)
+    return Update(update_id=1, message=msg)
+
+
+def test_the_reply_filter_takes_only_replies_to_the_three_prompts() -> None:
+    for prompt in (COPY_V3["fill_size"], COPY_V3["fill_leverage"], COPY_V3["fill_stop"]):
+        assert check.PROMPT_REPLY.check_update(_real_reply("2500", prompt))
+    assert not check.PROMPT_REPLY.check_update(_real_reply("2500", "Type a ticker:"))
+    assert not check.PROMPT_REPLY.check_update(_real_reply("2500", COPY_V3["fill_size"], bot=False))
+    assert not check.PROMPT_REPLY.check_update(
+        _real_reply("2500", COPY_V3["fill_size"], chat_type="group")
+    )
+    assert not check.PROMPT_REPLY.check_update(_real_reply("/list", COPY_V3["fill_size"]))
+
+
+def test_the_reply_handler_runs_before_the_wizards_and_after_sign_in(tmp_db: Database) -> None:
+    from telegram.ext import ConversationHandler
+
+    app = _App()
+    register_handlers(app, tmp_db)  # type: ignore[arg-type]
+    group0 = [h for h, g in app.captured if g == 0]
+    mine = next(i for i, h in enumerate(group0)
+                if isinstance(h, MessageHandler) and h.filters is check.PROMPT_REPLY)
+    wizards = [i for i, h in enumerate(group0) if isinstance(h, ConversationHandler)]
+    assert wizards and mine < min(wizards)
+    # sign-in's text handler is group -1 and lets a non-key reply through
+    from algovault_bot import signin
+
+    assert not signin.KEY_RE.fullmatch("2500")
+    assert any(g == -1 and isinstance(h, MessageHandler) for h, g in app.captured)

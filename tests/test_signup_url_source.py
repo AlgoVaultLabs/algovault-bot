@@ -61,6 +61,7 @@ BUTTON_TAGS = {
     "quota_75", "quota_90",                                       # notices.py — the captions
     "quota_followup_3d", "quota_followup_7d",                     # notices.py — the cadence
     "link_downgraded",                                            # notices.py — the win-back
+    "tg_check",                                                   # quota.py — /check's wall (TG-CHECK-W1 IC5)
 }
 # GATED_TAGS is EMPTY and stays declared. `link_downgraded` left it because the notice is LIVE —
 # the operator received one on 2026-09-07, which is what dispatched this wave. An empty set here

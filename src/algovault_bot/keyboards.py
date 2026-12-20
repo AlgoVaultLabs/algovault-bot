@@ -18,6 +18,9 @@ collide with the existing `bw:`/`uwa:`/`wb:`/`sw:`/`unlock:` handlers:
   - ``plans:*`` plan picker      — ``plans:monthly[:<campaign>]``, the `Pay monthly instead`
                                   swap (PRICING-PREPAID-FIRST-BOT-W1). It takes NO payment and
                                   opens no URL — it edits the tapped message's keyboard.
+  - ``chk:*``  /check            — built by `check.py` (TG-CHECK-W1): the coin and side taps,
+                                  the answer's size / leverage / stop buttons and `Others`, and
+                                  `📋 All the numbers`. Each carries the whole check it belongs to.
 
 The step grids take a ``prefix`` so the Watch (``wz``) and Scan (``scn``) wizards
 reuse the SAME TF/exchange builders (single-derivation — no duplicate arrays).
@@ -354,6 +357,21 @@ def open_private_chat_kb() -> InlineKeyboardMarkup:
     """B8's one button — the private chat, opened on the sign-in prompt."""
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton(OPEN_PRIVATE_CHAT_LABEL, url=SIGNIN_PRIVATE_DEEP_LINK)]]
+    )
+
+
+# ── TG-CHECK-W1 — `/check` in a group points to the private chat ─────────────────────────────
+#: `/start check` — what the group pointer's button opens: the private chat, on `/check`'s coin
+#: buttons. `handlers.parse_start_payload("check")` returns no acquisition source, so the link
+#: writes none.
+CHECK_START_PAYLOAD: Final = "check"
+CHECK_PRIVATE_DEEP_LINK: Final = f"https://t.me/algovaultofficialbot?start={CHECK_START_PAYLOAD}"
+
+
+def check_private_chat_kb() -> InlineKeyboardMarkup:
+    """The group pointer's one button: the sign-in pointer's label, opening `/check` instead."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(OPEN_PRIVATE_CHAT_LABEL, url=CHECK_PRIVATE_DEEP_LINK)]]
     )
 
 

@@ -48,7 +48,7 @@ def test_committed_snapshot_fully_covered() -> None:
 
 def test_derived_surface_matches_expected() -> None:
     caps = cap._load_fallback_snapshot()
-    assert cap.derive_commands(caps) == {"scan", "scanwatch", "funding"}
+    assert cap.derive_commands(caps) == {"scan", "scanwatch", "funding", "check"}  # TG-CHECK-W1 2.4
     assert cap.derive_alert_types(caps) == {"calls", "regime"}
 
 

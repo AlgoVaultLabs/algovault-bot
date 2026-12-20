@@ -283,6 +283,7 @@ def welcome_message(
     "🔔 Watch a coin → /watch BTC 4h\n"
     "🔍 Scan the top movers → /scan\n"
     "📈 Get one call now → /call ETH 1h\n"
+    f"{WELCOME_CHECK_LINE}\n"
     "\n"
     "New here? Just type /watch and I'll start you on BTC 1h (Binance).\n"
     "\n"
@@ -353,6 +354,7 @@ def help_message(monthly_total: int, daily_total: int) -> str:
     "   oi_change: fastest-rising open interest (oid)\n"
     "\n"
     "━━ Check right now ━━\n"
+    f"{HELP_CHECK_LINE}\n"
     "📈 /call <coin> <timeframe> [exchange]     one BUY/SELL/HOLD call (default BTC 1h Binance)\n"
     f"📊 /regime <coin> <timeframe> [exchange]   the market's mood, {regime_tfs} (default BTC 1h Binance)\n"
     "💰 /funding [how many]                     biggest funding gaps across exchanges (default top 5)\n"
@@ -866,3 +868,162 @@ RESUMED: Final = "▶️ Resumed. Your alerts are back on.\n📋 See your picks 
 RESUME_BUTTON_LABEL: Final = "▶️ Resume"
 #: The `/help` line, under `━━ Manage ━━`.
 HELP_STOP_LINE: Final = "⏸️ /stop    pause my messages (your watches stay) · /start resumes"
+
+
+# ── TG-CHECK-W1 — `/check`, the pre-trade check ──────────────────────────────────────────────
+#
+# Copy approved by Mr.1 2026-12-20 (vault `Prompt/ARC-TG-CHECK-copy-T3.md`, v3, P3 with his
+# `Others` amendment). Byte-exact: `tests/test_check.py` pins every string below. Venue names and
+# rule sentences are never typed here — they are the tool's own words, passed through.
+
+#: The `/` menu and Menu-button description, private chats only (`handlers.PRIVATE_COMMANDS`).
+CHECK_COMMAND_DESCRIPTION: Final = "Check a trade before you place it: GO, CAUTION or WAIT"
+#: The `/help` line, the first under `━━ Check right now ━━`.
+HELP_CHECK_LINE: Final = (
+    "✅ /check BTC long                 GO, CAUTION or WAIT before you trade (or send /check and tap)"
+)
+#: The `/start` welcome line, in "Start here:" after the `/call` line.
+WELCOME_CHECK_LINE: Final = "✅ Check a trade first → /check BTC long"
+#: `/check` with no coin. Sent with the coin buttons.
+CHECK_WHICH_COIN: Final = "✅ Which coin? Tap one, or type /check DOGE long"
+#: The two side buttons.
+CHECK_LONG_BUTTON: Final = "🟢 Long"
+CHECK_SHORT_BUTTON: Final = "🔴 Short"
+#: The answer's buttons that are words, not values.
+CHECK_NO_LEVERAGE_BUTTON: Final = "No leverage"
+CHECK_OTHERS_BUTTON: Final = "Others"
+CHECK_ALL_NUMBERS_BUTTON: Final = "📋 All the numbers"
+#: Appended to the button whose value is in use.
+CHECK_IN_USE_MARK: Final = " ✓"
+#: Mr.1's prompts, verbatim, each sent with a ForceReply so the user's next message answers it.
+CHECK_FILL_SIZE: Final = "Fill $..."
+CHECK_FILL_LEVERAGE: Final = "Fill ..x"
+CHECK_FILL_STOP: Final = "Fill Stop .. %"
+#: The answer when no rule failed (a GO).
+CHECK_NO_RULE_FAILED: Final = "No rule failed."
+#: A check that failed or ran out of time. It uses no alert.
+CHECK_FAILED: Final = "⌛ I couldn't finish that check. Try again in a minute."
+#: `/check` in a group. Sent with `keyboards.check_private_chat_kb`.
+CHECK_PRIVATE_ONLY: Final = "🔒 I answer /check in a private chat with me."
+#: The first words of each decision's headline.
+CHECK_DECISION_HEAD: Final[dict[str, str]] = {
+    "GO": "✅ GO",
+    "CAUTION": "⚠️ CAUTION",
+    "WAIT": "🛑 WAIT",
+}
+
+
+def _trim(value: float, places: int) -> str:
+    """A number to at most `places` decimals, with no trailing zeros: 10.15 → 10.2, 12.0 → 12."""
+    text = f"{value:.{places}f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def check_usd_order(amount: float) -> str:
+    """An order size: `$1,000` · `$2,500` · `$1,234.50`."""
+    return f"${amount:,.2f}" if amount % 1 else f"${int(amount):,}"
+
+
+def check_usd_cost(amount: float) -> str:
+    """A cost in dollars and cents: `$1.03` · `$1,234.56`."""
+    return f"${amount:,.2f}"
+
+
+def check_leverage(leverage: float) -> str:
+    """`5x` · `12.5x`."""
+    return f"{_trim(leverage, 2)}x"
+
+
+def check_stop(stop_pct: float) -> str:
+    """The stop button: `Stop 1%` · `Stop 1.5%`."""
+    return f"Stop {_trim(stop_pct, 2)}%"
+
+
+def check_unknown_coin(coin: str) -> str:
+    """A coin the tool does not list. Sent with the coin buttons."""
+    return f"I couldn't find {coin}. Which coin?"
+
+
+def check_which_side(coin: str) -> str:
+    """After the coin. Sent with the side buttons."""
+    return f"{coin}: long or short?"
+
+
+def check_checking(coin: str, side: str) -> str:
+    """Shown while it checks, then edited into the answer."""
+    return f"⏳ Checking {coin} {side}…"
+
+
+def check_headline(
+    decision: str,
+    coin: str,
+    side: str,
+    size_usd: float,
+    leverage: float | None,
+    stop_pct: float | None,
+    hold_hours: float | None,
+) -> str:
+    """`✅ GO — BTC long, $1,000 order, 8h hold` — exactly what was checked.
+
+    A leverage or a stop the user chose shows after the order, in its button's words (`10x`,
+    `stop 2%`), so the first line always says what the answer is for."""
+    parts = [f"{coin} {side}", f"{check_usd_order(size_usd)} order"]
+    if leverage is not None:
+        parts.append(check_leverage(leverage))
+    if stop_pct is not None:
+        parts.append(f"stop {_trim(stop_pct, 2)}%")
+    if hold_hours is not None:
+        parts.append(f"{_trim(hold_hours, 2)}h hold")
+    return f"{CHECK_DECISION_HEAD[decision]} — " + ", ".join(parts)
+
+
+def check_failed_line(detail: str) -> str:
+    """One failed rule, in the tool's words."""
+    return f"✗ {detail}"
+
+
+def check_rule_line(result: str, detail: str) -> str:
+    """`📋 All the numbers`: a rule as ✓ (pass), ✗ (fail) or · (not checked), in the tool's words."""
+    mark = {"pass": "✓", "fail": "✗"}.get(result, "·")
+    return f"{mark} {detail}"
+
+
+def check_cheapest(exchange: str, cost_usd: float, cost_bps: float) -> str:
+    """`💸 Cheapest: OKX, $1.03 in fees and funding (10.3 bps)` — the tool's `best_venue`."""
+    return (
+        f"💸 Cheapest: {exchange}, {check_usd_cost(cost_usd)} in fees and funding "
+        f"({_trim(cost_bps, 1)} bps)"
+    )
+
+
+def check_venue_cost(exchange: str, cost_usd: float, cost_bps: float) -> str:
+    """`📋 All the numbers`: one venue the tool priced, in the cheapest line's words."""
+    return (
+        f"💸 {exchange}: {check_usd_cost(cost_usd)} in fees and funding ({_trim(cost_bps, 1)} bps)"
+    )
+
+
+def check_break_even(accuracy_pct: float) -> str:
+    """`🎯 To break even, be right 55% of the time`."""
+    from decimal import ROUND_HALF_UP, Decimal
+
+    whole = Decimal(str(accuracy_pct)).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    return f"🎯 To break even, be right {whole}% of the time"
+
+
+def check_funding(hold_hours: float, value_bps: float, limit_bps: float) -> str:
+    """`💰 Funding over 8h: 0.32 bps (limit 10)`."""
+    return (
+        f"💰 Funding over {_trim(hold_hours, 2)}h: {_trim(value_bps, 2)} bps "
+        f"(limit {_trim(limit_bps, 2)})"
+    )
+
+
+def check_regime(timeframe: str, label: str, confidence: float) -> str:
+    """`📊 4h regime: RANGING (confidence 30)`."""
+    return f"📊 {timeframe} regime: {label} (confidence {_trim(confidence, 0)})"
+
+
+def check_expected_move(hold_hours: float, move_pct: float) -> str:
+    """`📋 All the numbers`: the expected move over the hold."""
+    return f"📈 Expected move over {_trim(hold_hours, 2)}h: {_trim(move_pct, 2)}%"

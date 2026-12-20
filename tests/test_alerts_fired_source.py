@@ -57,7 +57,9 @@ def test_migration_idempotent_runs_twice(tmp_db: Database) -> None:
 
 
 def test_allowed_sources_enum() -> None:
-    assert ALLOWED_ALERT_SOURCES == frozenset({"watch", "scanwatch", "scan", "webhook", "batch"})
+    assert ALLOWED_ALERT_SOURCES == frozenset(
+        {"watch", "scanwatch", "scan", "webhook", "batch", "check"}  # TG-CHECK-W1 IC1
+    )
 
 
 def test_record_alert_fired_rejects_unknown_source(tmp_db: Database) -> None:

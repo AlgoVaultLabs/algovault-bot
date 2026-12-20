@@ -17,7 +17,14 @@ import re
 import secrets
 from typing import Sequence
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+)
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -25,13 +32,14 @@ from telegram.ext import (
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
 )
 
 from datetime import datetime, timezone
 
 from . import (
-    adoption, asset_universe, batch, chat_member, keyboards, messages, referral, referral_client,
-    remove_picker, signin, signin_token, wizard,
+    adoption, asset_universe, batch, chat_member, check, keyboards, messages, referral,
+    referral_client, remove_picker, signin, signin_token, wizard,
 )
 from .messages import STARS_INTEREST_TOAST
 from .admin import handle_stats as admin_handle_stats
@@ -238,15 +246,38 @@ CURATED_COMMANDS: list[BotCommand] = [
     BotCommand("help", "Full command list"),
 ]
 
+# TG-CHECK-W1 — the private-chat menu: the curated list with `/check` after `/call`. Telegram shows
+# a private chat this list and every other chat `CURATED_COMMANDS`, so a group's menu never offers
+# a command that answers it with a pointer (`/check` works in private chats only).
+PRIVATE_COMMANDS: list[BotCommand] = [
+    entry
+    for c in CURATED_COMMANDS
+    for entry in (
+        (c, BotCommand("check", messages.CHECK_COMMAND_DESCRIPTION)) if c.command == "call" else (c,)
+    )
+]
+
 
 async def post_init(app: Application) -> None:
     """Populate Telegram's Menu button + `/` autocomplete on startup (TG-BUTTON-UX-W1).
-    Best-effort — never block the polling loop on a transient Bot-API error."""
-    try:
-        await app.bot.set_my_commands(CURATED_COMMANDS)
-        log.info('{"event": "set_my_commands_ok", "n": %d}', len(CURATED_COMMANDS))
-    except Exception as e:  # noqa: BLE001
-        log.warning('{"event": "set_my_commands_failed", "err": "%s"}', str(e)[:160])
+    Best-effort — never block the polling loop on a transient Bot-API error.
+
+    TG-CHECK-W1: two lists. The private-chat scope goes FIRST, so the first `set_my_commands_ok`
+    after a deploy is the one carrying `/check` (n = 17) — what the wave's host smoke reads."""
+    scoped: tuple[tuple[list[BotCommand], BotCommandScopeAllPrivateChats | None, str], ...] = (
+        (PRIVATE_COMMANDS, BotCommandScopeAllPrivateChats(), "all_private_chats"),
+        (CURATED_COMMANDS, None, "default"),
+    )
+    for commands, scope, name in scoped:
+        try:
+            await app.bot.set_my_commands(commands, scope=scope)
+            log.info(
+                '{"event": "set_my_commands_ok", "n": %d, "scope": "%s"}', len(commands), name
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                '{"event": "set_my_commands_failed", "scope": "%s", "err": "%s"}', name, str(e)[:160]
+            )
 
 
 # ── TG-BATCH-WATCHLIST-W1 — batch reply + helpers ──────────────
@@ -1658,6 +1689,13 @@ def register_handlers(app: Application, db: Database) -> None:
             # first-watch nudge below would take the reply field).
             await signin.send_prompt(update.message, update.effective_chat)
             return
+        elif args and args[0] == keyboards.CHECK_START_PAYLOAD:
+            # TG-CHECK-W1 — `/start check`, the target of the group pointer's button: the coin
+            # buttons. A /start is proof of an unblock, as on the welcome path; nothing else runs.
+            db.upsert_subscriber(chat_id, username, lang)
+            db.unmark_subscriber_blocked(chat_id)
+            await _check_in(update, chat_id, [])
+            return
         elif args and isinstance(args[0], str) and args[0].startswith(_REF_PREFIX):
             # TG-REFERRAL-W1: ?start=ref_<CODE> — record the referral + grant the
             # referee bonus, then onboard. The engine enforces one-grant-per-tg +
@@ -2105,6 +2143,40 @@ def register_handlers(app: Application, db: Database) -> None:
         reply = handle_call(db, chat_id, username, lang, args)
         await send_reply(update.message, reply)
 
+    async def _check_in(update: Update, chat_id: int, words: list[str]) -> None:
+        """TG-CHECK-W1 — `/check` in a private chat; anywhere else, the pointer (no row, no call)."""
+        if update.message is None:
+            return
+        if not check.is_private(update.effective_chat):
+            log.info('{"event": "check_refused_group", "chat_id": %d}', chat_id)
+            await update.message.reply_text(
+                messages.CHECK_PRIVATE_ONLY,
+                reply_markup=keyboards.check_private_chat_kb(),
+                disable_web_page_preview=True,
+            )
+            return
+        await check.on_command(db, chat_id, update.message, words)
+
+    async def _check(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message is None:
+            return
+        chat_id, username, lang = _user_meta(update)
+        if check.is_private(update.effective_chat):
+            db.upsert_subscriber(chat_id, username, lang)
+            _maybe_fire_first_command_event(db, chat_id)
+        await _check_in(update, chat_id, list(ctx.args or []))
+
+    async def _on_check_callback(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None or update.effective_chat is None:
+            return
+        await check.on_callback(db, update.effective_chat.id, query)
+
+    async def _on_check_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message is None or update.effective_chat is None:
+            return
+        await check.on_reply(db, update.effective_chat.id, ctx.bot, update.message)
+
     async def _funding(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None:
             return
@@ -2319,6 +2391,13 @@ def register_handlers(app: Application, db: Database) -> None:
     # registers in group -1 (see `signin.build_handlers`), so it sees a key before the wizards do.
     for _handler, _group in signin.build_handlers(db, link=link_with_key):
         app.add_handler(_handler, group=_group)
+    # TG-CHECK-W1 — /check, its `chk:` buttons and the reply to an `Others` prompt. Non-blocking:
+    # a check waits up to 20 s on the tool, and no other chat waits behind it. The reply handler
+    # sits in group 0 BEFORE the wizards, so a parked wizard never reads a typed size as a ticker;
+    # its filter matches only a reply to one of the three prompts, so every other text passes by.
+    app.add_handler(CommandHandler("check", _check, block=False))
+    app.add_handler(CallbackQueryHandler(_on_check_callback, pattern=check.CALLBACK_PATTERN, block=False))
+    app.add_handler(MessageHandler(check.PROMPT_REPLY, _on_check_reply, block=False))
     # GROWTH-TG-PLAN-PICKER-W1 R4 — the plan picker as a command.
     app.add_handler(CommandHandler("upgrade", _upgrade))
     # GROWTH-TG-STARS-DEMAND-PROBE-W1 R3 — the demand probe. Its OWN handler and its own
