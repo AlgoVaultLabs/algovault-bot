@@ -626,6 +626,7 @@ def wall_followup_pass(
     it is produced on both paths — a dry run that reported nothing would leave the operator
     approving a cadence they could not see.
     """
+    from . import outbound
     from .broadcast import sendDM
     from .quota import evaluate_delivery
 
@@ -639,6 +640,8 @@ def wall_followup_pass(
         "wall_followup_superseded": 0,
         "wall_followup_skipped": 0,
         "wall_followup_flag_off": 0,
+        # TG-STOP-PAUSE-W1 — follow-up kinds whose moment passed while the chat was paused.
+        "wall_followup_paused": 0,
     }
     table: list[FollowupRow] = []
     enabled = _wall_followups_enabled()
@@ -735,6 +738,26 @@ def wall_followup_pass(
         if not enabled:
             counts["wall_followup_flag_off"] += 1
             entry["skip_reason"] = "flag_off"
+            continue
+        # 🛑 TG-STOP-PAUSE-W1 (ruling Q1) — A PAUSED CHAT IS NEVER COMPOSED OR PUSHED, and a kind
+        # that comes due while it is paused is recorded ONCE as 'superseded': its moment passed
+        # unsent, the meaning that status already has when the 7d touch replaces the 3d one. So it
+        # is never sent after resume ("nothing skipped while paused is sent later"), and a kind
+        # that comes due AFTER resume sends exactly as before. Only a READABLE pause counts here:
+        # on a read error this reads "not paused", the send below reaches `outbound`, and the
+        # seam refuses it fail-closed — recorded nowhere, so nothing is burned on a doubt.
+        if outbound.is_paused(db, chat_id):
+            entry["skip_reason"] = "paused"
+            entry["would_send"] = None
+            entry["would_supersede"] = [k for _, k, _ in due]
+            if dry_run:
+                continue
+            for _, paused_kind, paused_campaign in due:
+                db.record_notice(
+                    chat_id, paused_kind, episode_key, "superseded",
+                    paused_campaign, now.isoformat(),
+                )
+                counts["wall_followup_paused"] += 1
             continue
         if dry_run:
             continue

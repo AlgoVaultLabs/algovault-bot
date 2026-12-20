@@ -449,53 +449,230 @@ def test_lane_downgrade_notice(tmp_db: Database, dm_bot: RecordingBot) -> None:
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 
 
-def test_lane_wall_followup(
+# ── lane 7: wall follow-ups (entitlement_drain.wall_followup_pass). Ruling Q1: a paused chat is
+#    never composed or pushed; a kind that comes due WHILE paused is recorded once as
+#    'superseded' (its moment passed unsent), so it is never sent after resume; a kind that comes
+#    due after resume sends as today. ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def followups(
     tmp_db: Database, dm_bot: RecordingBot, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> Any:
+    """Run the pass at `NOW + days`, with quota's clock pinned to the same instant."""
     from algovault_bot import entitlement_drain as ed
 
     monkeypatch.setenv(ed.WALL_FOLLOWUPS_FLAG, "1")
-    monkeypatch.setattr(quota, "_now", lambda: NOW)
-    _paused(tmp_db, 53)
-    with tmp_db._cursor() as cur:
+
+    def run(days: float = 0.0, *, dry_run: bool = False) -> tuple[dict[str, int], list[Any]]:
+        at = NOW + timedelta(days=days)
+        monkeypatch.setattr(quota, "_now", lambda: at)
+        return ed.wall_followup_pass(tmp_db, tmp_db.path, now=at, dry_run=dry_run)
+
+    return run
+
+
+def _walled_days_ago(db: Database, chat_id: int, days: float) -> None:
+    """A free chat walled on the monthly meter `days` before NOW, with a watch to resume."""
+    db.upsert_subscriber(chat_id, "u", "en")
+    with db._cursor() as cur:
         cur.execute(
             "UPDATE subscribers SET alert_count = ?, alerts_window_start = ?, "
             "quota_100_last_fired_at = ? WHERE chat_id = ?",
-            (FREE_TIER_MONTHLY_QUOTA, (NOW - timedelta(days=5)).isoformat(),
-             (NOW - timedelta(days=4)).isoformat(), 53),
+            (FREE_TIER_MONTHLY_QUOTA, (NOW - timedelta(days=days + 1)).isoformat(),
+             (NOW - timedelta(days=days)).isoformat(), chat_id),
         )
-    tmp_db.add_watch(53, "BTC", "1h", "BINANCE", "calls")
+    db.add_watch(chat_id, "BTC", "1h", "BINANCE", "calls")
 
-    counts, _ = ed.wall_followup_pass(tmp_db, tmp_db.path, now=NOW)
-    assert counts["wall_followup_3d"] == 0
+
+def _notices(db: Database, chat_id: int) -> dict[str, str]:
+    with db._cursor() as cur:
+        return {
+            r[0]: r[1] for r in cur.execute(
+                "SELECT kind, status FROM notice_ledger WHERE chat_id = ?", (chat_id,)
+            )
+        }
+
+
+def test_lane_wall_followup_paused_across_the_3d_due_date(
+    tmp_db: Database, dm_bot: RecordingBot, followups: Any
+) -> None:
+    """(a) paused across the 3d due date, then resumed → 3d never sent, 7d sent when due."""
+    _walled_days_ago(tmp_db, 53, 4)
+    assert tmp_db.pause_chat(53, PAUSED_AT)
+
+    counts, table = followups(0)
     assert dm_bot.calls == []
-    assert _delivery_writes(tmp_db, 53)["notice_sent"] == 0
+    assert counts["wall_followup_paused"] == 1 and counts["wall_followup_3d"] == 0
+    assert _notices(tmp_db, 53) == {"wall_followup_3d": "superseded"}
+    assert table[0]["skip_reason"] == "paused" and table[0]["would_send"] is None
+
+    counts, _ = followups(0.5)  # still paused: recorded ONCE, never again
+    assert counts["wall_followup_paused"] == 0 and dm_bot.calls == []
 
     tmp_db.resume_chat(53)
-    counts, _ = ed.wall_followup_pass(tmp_db, tmp_db.path, now=NOW)
-    assert counts["wall_followup_3d"] == 1 and len(dm_bot.to(53)) == 1
+    counts, _ = followups(1)  # resumed: the 3d moment passed unsent, nothing to send
+    assert dm_bot.calls == [] and counts["wall_followup_3d"] == 0
+
+    counts, _ = followups(4)  # day 8: the 7d touch came due AFTER resume → sent as today
+    assert counts["wall_followup_7d"] == 1 and len(dm_bot.to(53)) == 1
+    assert _notices(tmp_db, 53) == {
+        "wall_followup_3d": "superseded", "wall_followup_7d": "sent",
+    }
 
 
-def test_lane_referral_notification(
-    tmp_db: Database, dm_bot: RecordingBot, monkeypatch: pytest.MonkeyPatch
+def test_lane_wall_followup_paused_across_both_due_dates(
+    tmp_db: Database, dm_bot: RecordingBot, followups: Any
 ) -> None:
+    """(b) paused across both → neither sent."""
+    _walled_days_ago(tmp_db, 57, 4)
+    tmp_db.pause_chat(57, PAUSED_AT)
+    followups(0)
+    counts, _ = followups(4)
+    assert counts["wall_followup_paused"] == 1
+    tmp_db.resume_chat(57)
+    counts, _ = followups(5)
+    assert dm_bot.calls == []
+    assert counts["wall_followup_3d"] == counts["wall_followup_7d"] == 0
+    assert _notices(tmp_db, 57) == {
+        "wall_followup_3d": "superseded", "wall_followup_7d": "superseded",
+    }
+
+
+def test_lane_wall_followup_never_paused_is_unchanged(
+    tmp_db: Database, dm_bot: RecordingBot, followups: Any
+) -> None:
+    """(c) never paused → unchanged."""
+    _walled_days_ago(tmp_db, 58, 4)
+    counts, _ = followups(0)
+    assert counts["wall_followup_3d"] == 1 and counts["wall_followup_paused"] == 0
+    counts, _ = followups(4)
+    assert counts["wall_followup_7d"] == 1
+    assert len(dm_bot.to(58)) == 2
+    assert _notices(tmp_db, 58) == {"wall_followup_3d": "sent", "wall_followup_7d": "sent"}
+
+
+def test_lane_wall_followup_dry_run_reports_the_pause_and_writes_nothing(
+    tmp_db: Database, dm_bot: RecordingBot, followups: Any
+) -> None:
+    _walled_days_ago(tmp_db, 59, 4)
+    tmp_db.pause_chat(59, PAUSED_AT)
+    counts, table = followups(0, dry_run=True)
+    assert table[0]["skip_reason"] == "paused" and table[0]["would_send"] is None
+    assert _notices(tmp_db, 59) == {} and dm_bot.calls == []
+
+
+def test_lane_wall_followup_seam_alone_holds_a_chat_paused_after_the_check(
+    tmp_db: Database, dm_bot: RecordingBot, followups: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paused between the pass's check and its send: the seam refuses, nothing is recorded."""
+    _walled_days_ago(tmp_db, 60, 4)
+    tmp_db.pause_chat(60, PAUSED_AT)
+    monkeypatch.setattr(outbound, "is_paused", lambda _db, _cid: False)
+    counts, _ = followups(0)
+    assert dm_bot.calls == [] and counts["wall_followup_3d"] == 0
+    assert _notices(tmp_db, 60) == {}
+
+
+# ── lane 8: referral notifications (referral_drain). Ruling Q2: when EVERY chat mapped to the
+#    code is readably paused, the notice is marked delivered without a send and counted
+#    `skipped_paused`; a pause-read error keeps it pending; a mix keeps today's path. ────────
+
+
+@pytest.fixture()
+def referral(monkeypatch: pytest.MonkeyPatch) -> Any:
     from algovault_bot import referral_client, referral_drain
 
+    state: dict[str, Any] = {"pending": [], "marked": []}
+    monkeypatch.setattr(referral_client, "get_notifications", lambda *a, **k: list(state["pending"]))
+
+    def _mark(nid: int) -> bool:
+        state["marked"].append(nid)
+        state["pending"] = [n for n in state["pending"] if n["id"] != nid]
+        return True
+
+    monkeypatch.setattr(referral_client, "mark_delivered", _mark)
+    state["drain"] = referral_drain.drain_referral_notifications
+    return state
+
+
+def _notification(nid: int, code: str) -> dict[str, Any]:
+    return {"id": nid, "code": code, "event": "friend_joined", "payload": {}}
+
+
+def test_lane_referral_all_paused_is_consumed_unsent(
+    tmp_db: Database, dm_bot: RecordingBot, referral: Any, caplog: pytest.LogCaptureFixture
+) -> None:
     _paused(tmp_db, 54)
     tmp_db.set_referral_code(54, "PAUSE54")
-    marked: list[int] = []
-    monkeypatch.setattr(
-        referral_client, "get_notifications",
-        lambda *a, **k: [{"id": 9, "code": "PAUSE54", "event": "friend_joined", "payload": {}}],
-    )
-    monkeypatch.setattr(referral_client, "mark_delivered", lambda nid: marked.append(nid))
+    referral["pending"] = [_notification(9, "PAUSE54")]
 
-    referral_drain.drain_referral_notifications(db_path=tmp_db.path)
-    assert dm_bot.calls == [] and marked == []
+    with caplog.at_level(logging.INFO, logger="algovault_bot.referral_drain"):
+        res = referral["drain"](db_path=tmp_db.path)
+    assert dm_bot.calls == [] and referral["marked"] == [9]
+    assert res["skipped_paused"] == 1 and res["sent"] == 0 and res["failed"] == 0
+    lines = [
+        json.loads(r.getMessage()) for r in caplog.records
+        if "referral_notification_skipped_paused" in r.getMessage()
+    ]
+    assert lines == [{"event": "referral_notification_skipped_paused", "id": 9, "chats": 1}]
 
     tmp_db.resume_chat(54)
-    referral_drain.drain_referral_notifications(db_path=tmp_db.path)
-    assert len(dm_bot.to(54)) == 1 and marked == [9]
+    referral["drain"](db_path=tmp_db.path)
+    assert dm_bot.calls == [], "nothing skipped while paused is sent later"
+
+    referral["pending"] = [_notification(10, "PAUSE54")]  # a new event after resume
+    res = referral["drain"](db_path=tmp_db.path)
+    assert len(dm_bot.to(54)) == 1 and referral["marked"] == [9, 10] and res["sent"] == 1
+
+
+def test_lane_referral_pause_read_error_keeps_it_pending(
+    tmp_db: Database, dm_bot: RecordingBot, referral: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _paused(tmp_db, 73)
+    tmp_db.set_referral_code(73, "PAUSE73")
+    referral["pending"] = [_notification(11, "PAUSE73")]
+
+    def _broken(self: Database, _cid: int) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Database, "is_paused", _broken)
+    res = referral["drain"](db_path=tmp_db.path)
+    assert dm_bot.calls == [] and referral["marked"] == [] and res["skipped_paused"] == 0
+
+
+def test_lane_referral_mixed_paused_and_running_keeps_todays_path(
+    tmp_db: Database, dm_bot: RecordingBot, referral: Any
+) -> None:
+    _paused(tmp_db, 74)
+    tmp_db.upsert_subscriber(75, "u", "en")
+    tmp_db.set_referral_code(74, "MIX74")
+    tmp_db.set_referral_code(75, "MIX74")
+    referral["pending"] = [_notification(12, "MIX74")]
+    res = referral["drain"](db_path=tmp_db.path)
+    assert dm_bot.to(74) == [] and len(dm_bot.to(75)) == 1
+    assert referral["marked"] == [12] and res["sent"] == 1 and res["skipped_paused"] == 0
+
+
+def test_lane_referral_dry_run_marks_nothing(
+    tmp_db: Database, dm_bot: RecordingBot, referral: Any
+) -> None:
+    _paused(tmp_db, 76)
+    tmp_db.set_referral_code(76, "PAUSE76")
+    referral["pending"] = [_notification(13, "PAUSE76")]
+    res = referral["drain"](db_path=tmp_db.path, dry_run=True)
+    assert referral["marked"] == [] and dm_bot.calls == [] and res["skipped_paused"] == 1
+
+
+def test_lane_referral_seam_alone_holds_a_chat_paused_after_the_check(
+    tmp_db: Database, dm_bot: RecordingBot, referral: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _paused(tmp_db, 77)
+    tmp_db.set_referral_code(77, "PAUSE77")
+    referral["pending"] = [_notification(14, "PAUSE77")]
+    monkeypatch.setattr(outbound, "is_paused", lambda _db, _cid: False)
+    referral["drain"](db_path=tmp_db.path)
+    assert dm_bot.calls == [] and referral["marked"] == []
 
 
 def test_lane_first_watch_nudge(tmp_db: Database, dm_bot: RecordingBot) -> None:

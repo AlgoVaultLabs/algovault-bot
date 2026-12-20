@@ -11,9 +11,10 @@ is LEFT pending (delivered once they next open /referral). NEVER uses send_teleg
 """
 from __future__ import annotations
 
+import json
 import logging
 
-from . import referral, referral_client
+from . import outbound, referral, referral_client
 from .broadcast import sendDM
 from .db import DEFAULT_DB_PATH, Database
 
@@ -28,6 +29,7 @@ def drain_referral_notifications(db_path: str = DEFAULT_DB_PATH, dry_run: bool =
     pending = referral_client.get_notifications()
     sent = 0
     skipped_uncached = 0
+    skipped_paused = 0
     failed = 0
     for n in pending:
         nid = n.get("id")
@@ -40,6 +42,20 @@ def drain_referral_notifications(db_path: str = DEFAULT_DB_PATH, dry_run: bool =
         if not chat_ids:
             # referrer's code not cached yet (hasn't run /referral since deploy) — leave pending
             skipped_uncached += 1
+            continue
+        # TG-STOP-PAUSE-W1 (ruling Q2) — EVERY chat for this code paused by /stop: the moment
+        # passes unsent, and the notice is marked delivered so it is never sent after resume
+        # ("nothing skipped while paused is sent later"; /referral still shows the stats). Only a
+        # READABLE pause counts: on a read error `outbound.is_paused` reads False, today's path
+        # runs, the seam refuses fail-closed, and the notice stays pending. A mix of paused and
+        # running chats keeps today's path — the seam refuses only the paused ones.
+        if all(outbound.is_paused(db, chat_id) for chat_id in chat_ids):
+            skipped_paused += 1
+            log.info(json.dumps({
+                "event": "referral_notification_skipped_paused", "id": nid, "chats": len(chat_ids),
+            }))
+            if not dry_run:
+                referral_client.mark_delivered(nid)
             continue
         ok_any = False
         for chat_id in chat_ids:
@@ -59,6 +75,9 @@ def drain_referral_notifications(db_path: str = DEFAULT_DB_PATH, dry_run: bool =
         elif ok_any:
             referral_client.mark_delivered(nid)  # mark only after a real successful send
             sent += 1
-    result = {"pending": len(pending), "sent": sent, "skipped_uncached": skipped_uncached, "failed": failed}
+    result = {
+        "pending": len(pending), "sent": sent, "skipped_uncached": skipped_uncached,
+        "skipped_paused": skipped_paused, "failed": failed,
+    }
     log.info('{"event":"referral_drain","result":%s}', result)
     return result
