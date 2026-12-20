@@ -16,6 +16,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -90,6 +92,17 @@ def _fired(db: Database, chat_id: int, fired_at: str, source: str = "check") -> 
         )
 
 
+def _epoch(bot_form: str) -> float:
+    return datetime.strptime(bot_form, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+
+
+@pytest.fixture(autouse=True)
+def _as_at_read_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test reads as at READ_AT + 1 s unless it sets the module's clock itself: the counts
+    below are the 60-day read's, which only runs then. The guard's own tests move the clock back."""
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch(READ_AT) + 1)
+
+
 def _run(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, str]:
     rc = check_read.main(list(args))
     return rc, capsys.readouterr().out
@@ -151,8 +164,9 @@ def test_b_clean_is_empty_at_the_real_clocks(tmp_db: Database, capsys) -> None:
     assert CLEAN_EDGE < B_START
 
 
-def test_b_clean_edges_at_a_later_t3(tmp_db: Database, capsys) -> None:
+def test_b_clean_edges_at_a_later_t3(tmp_db: Database, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
     t3 = "2027-01-30T00:00:00Z"                        # T3 - 7 d = 2027-01-23 00:00:00
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch("2027-03-31 00:00:00"))  # its READ_AT
     _sub(tmp_db, IDS[0], "2027-01-22 23:59:59")        # clean
     _sub(tmp_db, IDS[1], "2027-01-23 00:00:00")        # the edge: B, not clean
     _sub(tmp_db, IDS[2], "2027-01-29 23:59:59")        # B, not clean
@@ -353,8 +367,10 @@ def test_no_chat_id_or_row_is_ever_printed(tmp_db: Database, capsys, mode: str) 
 
 
 @pytest.mark.parametrize("mode", ["instrument", "first-answer"])
-def test_modes_before_read_at_print_booleans_never_a_count(tmp_db: Database, capsys, mode: str) -> None:
+def test_modes_before_read_at_print_booleans_never_a_count(tmp_db: Database, capsys, mode: str,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """Before READ_AT only these two modes run on production data (spec § Never before READ_AT)."""
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch(T3_BOT) + 3600)
     _seed_everything(tmp_db)
     got = _read(capsys, tmp_db, mode=mode)
     for key, value in got.items():
@@ -379,6 +395,70 @@ def test_first_answer_is_one_boolean(tmp_db: Database, capsys) -> None:
     assert _read(capsys, tmp_db, mode="first-answer")["check_row_since_t3"] == "false"
     _fired(tmp_db, IDS[2], T3_BOT)                             # at T3: it
     assert _read(capsys, tmp_db, mode="first-answer")["check_row_since_t3"] == "true"
+
+
+# ── read mode before READ_AT: not_due, on the module's own clock (review 1, F3) ─────────────
+
+NOT_DUE = "CHECK_READ_REASON=not_due read_at=2027-02-18T11:47:49Z\n" + TOKEN + "INDETERMINATE\n"
+
+
+def _no_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_a: object, **_k: object) -> None:
+        raise AssertionError("the store was touched before READ_AT")
+    monkeypatch.setattr(check_read, "drop_privileges_to_owner", refuse)
+    monkeypatch.setattr(check_read, "open_read_only", refuse)
+    monkeypatch.setattr(check_read.block_audit, "audit", refuse)
+
+
+@pytest.mark.parametrize("before", [1, 3600, 59 * 86_400], ids=["1s", "1h", "59d"])
+def test_read_mode_before_read_at_is_not_due_and_opens_no_store(
+        tmp_db: Database, capsys, monkeypatch: pytest.MonkeyPatch, before: int) -> None:
+    _seed_everything(tmp_db)
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch(READ_AT) - before)
+    _no_store(monkeypatch)
+    rc, out = _run(capsys, "--mode", "read", "--t3-deploy-at", T3, "--db", tmp_db.path)
+    assert (rc, out) == (3, NOT_DUE)
+
+
+def test_read_mode_at_read_at_reads(tmp_db: Database, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_everything(tmp_db)
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch(READ_AT))
+    assert _read(capsys, tmp_db)["mode"] == "read"
+
+
+def test_no_bound_brings_read_at_earlier(tmp_db: Database, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    """READ_AT is the later of the registered one and the bound + 60 d: the earliest bound the
+    module accepts (B_START) still waits for the registered READ_AT, and a later bound waits longer."""
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch(READ_AT) - 1)
+    _no_store(monkeypatch)
+    rc, out = _run(capsys, "--mode", "read", "--t3-deploy-at", "2026-12-20T08:15:04Z", "--db", tmp_db.path)
+    assert (rc, out) == (3, NOT_DUE)
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch(READ_AT) + 86_400)
+    rc, out = _run(capsys, "--mode", "read", "--t3-deploy-at", "2026-12-22T00:00:00Z", "--db", tmp_db.path)
+    assert (rc, out) == (3, "CHECK_READ_REASON=not_due read_at=2027-02-20T00:00:00Z\n"
+                            + TOKEN + "INDETERMINATE\n")
+
+
+@pytest.mark.parametrize("flag", [("--now", "2027-03-01T00:00:00Z"), ("--read-at", "2026-12-20T12:00:00Z")])
+def test_no_flag_moves_the_clock(tmp_db: Database, capsys, monkeypatch: pytest.MonkeyPatch, flag) -> None:
+    monkeypatch.setattr(check_read, "_clock", lambda: _epoch(READ_AT) - 1)
+    _no_store(monkeypatch)
+    rc, out = _run(capsys, "--mode", "read", "--t3-deploy-at", T3, "--db", tmp_db.path, *flag)
+    assert (rc, _verdict(out)) == (3, "INDETERMINATE")
+    assert not re.search(r"^(n_|k_|m2_|detected)", out, re.M)
+
+
+@pytest.mark.skipif(time.time() >= _epoch(READ_AT), reason="the wall clock is past READ_AT")
+def test_the_real_cli_on_the_wall_clock_is_not_due(tmp_db: Database) -> None:
+    """`python -B -m` as an ad-hoc caller on signal-1 would run it today: no seam, no figure."""
+    _seed_everything(tmp_db)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    r = subprocess.run(
+        [sys.executable, "-B", "-m", "algovault_bot.check_read", "--mode", "read",
+         "--t3-deploy-at", T3, "--db", tmp_db.path],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert (r.returncode, r.stdout) == (3, NOT_DUE), r.stdout + r.stderr
 
 
 def test_the_echo_is_the_bound_it_read(tmp_db: Database, capsys) -> None:

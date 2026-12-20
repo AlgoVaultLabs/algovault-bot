@@ -19,7 +19,10 @@ CLI:
 
 Modes:
   read          the counts the pre-registration's §6 needs and its "Always reported" list. Run by
-                the 60-day read at READ_AT only; before it, nothing prints an outcome figure.
+                the 60-day read at READ_AT only. Before READ_AT on this module's own clock (no flag
+                or env moves it) it prints `CHECK_READ_REASON=not_due read_at=<ISO>` and
+                INDETERMINATE, exits 3 and opens no store: an ad-hoc call cannot look early.
+                READ_AT is the later of the registered one and the bound + 60 d.
   instrument    booleans only: the store opens, the three tables and every column the read's SQL
                 reads are there, T3_DEPLOY_AT is at or after B_START. Reads no row.
   first-answer  one boolean: does any `check` row (a delivered `/check` answer) exist since
@@ -39,7 +42,9 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
-from typing import Final, Sequence
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Final, NoReturn, Sequence
 
 from . import block_audit
 from .db import DEFAULT_DB_PATH
@@ -55,6 +60,13 @@ MODES: Final = ("read", "instrument", "first-answer")
 # julianday(), because the ledgers hold two stamp forms (prereg P6).
 B_START: Final = "2026-12-20 08:15:04"
 B_START_ISO: Final = "2026-12-20T08:15:04Z"
+
+# Prereg §0: READ_AT = T3_DEPLOY_AT + 60 d. T3 was recorded 2026-12-20T11:47:49Z, so the registered
+# READ_AT is pinned here as well: no `--t3-deploy-at` brings read mode earlier than it.
+READ_AT: Final = "2027-02-18 11:47:49"
+READ_DAYS: Final = 60
+# The module's clock seam. Tests replace it; nothing on the command line or in the env does.
+_clock: Callable[[], float] = time.time
 
 # What the pre-registration's SQL (and block_audit's, which it names) reads. A store without one
 # of these cannot be read as registered: FAIL, never a zero.
@@ -148,6 +160,17 @@ class SchemaMissing(Exception):
     """The store opened and lacks a table or column the registered SQL reads. Always FAIL."""
 
 
+class NotDue(Exception):
+    """Read mode before READ_AT. Always INDETERMINATE, and raised before the store is touched."""
+
+
+def _read_at(t3: str) -> datetime:
+    """The later of the registered READ_AT and the bound + 60 d (both in the bot's UTC form)."""
+    def utc(bot_form: str) -> datetime:
+        return datetime.strptime(bot_form, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    return max(utc(READ_AT), utc(t3) + timedelta(days=READ_DAYS))
+
+
 def _t3(value: str) -> tuple[str, str]:
     """-> (bot form, ISO `Z` form). Refuses anything before B_START: the arms would be empty."""
     bot = block_audit.normalize_since(value)          # raises block_audit.Unreadable
@@ -201,6 +224,10 @@ def audit(db_path: str, mode: str, t3_value: str) -> list[tuple[str, str]]:
     if mode not in MODES:
         raise Unreadable(f"mode_unknown {mode!r}")
     t3, t3_iso = _t3(t3_value)
+    if mode == "read":
+        read_at = _read_at(t3)
+        if _clock() < read_at.timestamp():
+            raise NotDue("not_due read_at=" + read_at.strftime("%Y-%m-%dT%H:%M:%SZ"))
     drop_privileges_to_owner(db_path)
     conn = open_read_only(db_path)
     try:
@@ -237,7 +264,7 @@ def _refuse(word: str, reason: str) -> int:
 
 
 class _Parser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:  # type: ignore[override]
+    def error(self, message: str) -> NoReturn:
         raise Unreadable(f"usage {message}")
 
 
@@ -251,7 +278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pairs = audit(args.db, args.mode, args.t3_deploy_at)
     except SchemaMissing as e:
         return _refuse("FAIL", str(e))
-    except (Unreadable, block_audit.Unreadable) as e:
+    except (NotDue, Unreadable, block_audit.Unreadable) as e:
         return _refuse("INDETERMINATE", str(e))
     except Exception as e:  # noqa: BLE001 — anything unread is INDETERMINATE, never a missing token
         return _refuse("INDETERMINATE", f"crash {type(e).__name__}: {e}")
