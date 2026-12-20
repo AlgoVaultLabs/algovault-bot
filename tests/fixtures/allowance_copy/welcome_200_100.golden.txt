@@ -14,6 +14,7 @@ Start here:
 🔔 Watch a coin → /watch BTC 4h
 🔍 Scan the top movers → /scan
 📈 Get one call now → /call ETH 1h
+✅ Check a trade first → /check BTC long
 
 New here? Just type /watch and I'll start you on BTC 1h (Binance).
 
