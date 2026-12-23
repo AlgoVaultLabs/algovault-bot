@@ -557,6 +557,13 @@ PAUSE_MIGRATIONS = (
     "ALTER TABLE subscribers ADD COLUMN paused_at TIMESTAMP",
 )
 
+# TG-WATCH-DEDUP-W1 — the last BUY/SELL this watch DELIVERED and the confidence it showed. NULL =
+# nothing to repeat, so the next BUY/SELL is sent. `alert_engine.is_repeat_call` is the only reader.
+WATCH_LAST_CALL_MIGRATIONS = (
+    "ALTER TABLE watchlists ADD COLUMN last_sent_call TEXT",
+    "ALTER TABLE watchlists ADD COLUMN last_sent_confidence INTEGER",
+)
+
 #: `hours_since_start` buckets over BLOCKED rows, disjoint: [<1 h), [1, 24 h), [24, 168 h),
 #: [≥ 168 h), and no subscriber row at the moment.
 HOURS_SINCE_START_BUCKETS: Final = ("lt_1h", "lt_24h", "lt_168h", "ge_168h", "null")
@@ -1120,8 +1127,11 @@ class Database:
                 # unblock. A new table; touches nothing above. Additive.
                 *CHAT_MEMBER_EVENTS_MIGRATIONS,
                 # TG-STOP-PAUSE-W1 (2026-12-20): `/stop`'s pause, read by `outbound.py`.
-                # One nullable column; touches nothing above. Additive, LAST.
+                # One nullable column; touches nothing above. Additive.
                 *PAUSE_MIGRATIONS,
+                # TG-WATCH-DEDUP-W1 (2026-12-23): the last call each watch delivered.
+                # Two nullable columns; touches nothing above. Additive, LAST.
+                *WATCH_LAST_CALL_MIGRATIONS,
             ):
                 try:
                     cur.execute(stmt)
@@ -1682,7 +1692,8 @@ class Database:
                 SELECT chat_id, coin, timeframe, exchange, alert_type,
                        regime_last_seen, regime_pending, last_fetched_at,
                        last_verdict, last_verdict_streak, fetch_fail_streak,
-                       regime_tf_read, regime_bar_epoch
+                       regime_tf_read, regime_bar_epoch,
+                       last_sent_call, last_sent_confidence
                 FROM watchlists
                 """
             )
@@ -2544,6 +2555,26 @@ class Database:
                 "WHERE fired_at >= datetime('now', '-1 day')"
             )
             return int(cur.fetchone()[0])
+
+    def set_watch_last_call(
+        self,
+        chat_id: int,
+        coin: str,
+        timeframe: str,
+        exchange: str,
+        call: str | None,
+        confidence: int | None,
+    ) -> None:
+        """TG-WATCH-DEDUP-W1 — remember the BUY/SELL just delivered on this watch, or forget it
+        (None, None) so that the next one is sent whatever it says."""
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE watchlists SET last_sent_call = ?, last_sent_confidence = ?
+                WHERE chat_id = ? AND coin = ? AND timeframe = ? AND exchange = ?
+                """,
+                (call, confidence, chat_id, coin, timeframe, exchange),
+            )
 
     def update_watch_after_fetch(
         self,

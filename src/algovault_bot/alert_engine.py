@@ -74,6 +74,10 @@ LOW_CONFIDENCE_THRESHOLD: int = 50
 # Confidence floor for a See Also cell to be shown. Operator-set 2026-05-08.
 SEE_ALSO_MIN_CONFIDENCE: int = 80
 
+# TG-WATCH-DEDUP-W1 — while a watch's call keeps its direction, it is sent again only when
+# confidence has moved this many points, up or down, from the last call sent. Mr.1, 2026-12-23.
+REPEAT_CALL_CONFIDENCE_MOVE: int = 10
+
 
 log = logging.getLogger("algovault_bot.alert_engine")
 
@@ -105,6 +109,9 @@ class WatchRow:
     # test double): the read is adopted as-is, with no re-baseline.
     regime_tf_read: str | None = None
     regime_bar_epoch: int | None = None
+    # TG-WATCH-DEDUP-W1 — the last BUY/SELL this watch delivered; None = nothing to repeat.
+    last_sent_call: str | None = None
+    last_sent_confidence: int | None = None
 
 
 def _row_get(r: Any, key: str) -> Any:
@@ -131,11 +138,28 @@ def _row_from_sqlite(r: Any) -> WatchRow:
         last_fetched_epoch=_iso_to_epoch(_row_get(r, "last_fetched_at")),
         regime_tf_read=_row_get(r, "regime_tf_read"),
         regime_bar_epoch=_maybe_optional_int(_row_get(r, "regime_bar_epoch")),
+        last_sent_call=_row_get(r, "last_sent_call"),
+        last_sent_confidence=_maybe_optional_int(_row_get(r, "last_sent_confidence")),
     )
 
 
 def _maybe_optional_int(v: Any) -> int | None:
     return None if v is None else int(v)
+
+
+def is_repeat_call(row: WatchRow, call: str, confidence: int) -> bool:
+    """TG-WATCH-DEDUP-W1 — True when this BUY/SELL tells the chat nothing new: the direction it
+    was last sent, with confidence under REPEAT_CALL_CONFIDENCE_MOVE points away from that call."""
+    if row.last_sent_call != call or row.last_sent_confidence is None:
+        return False
+    return abs(confidence - row.last_sent_confidence) < REPEAT_CALL_CONFIDENCE_MOVE
+
+
+def _forget_last_call(db: Database, row: WatchRow) -> None:
+    """The call ended (a HOLD), or this watch's trade call is not being read and an unseen HOLD
+    could have ended it. Either way the next BUY/SELL is news."""
+    if row.last_sent_call is not None:
+        db.set_watch_last_call(row.chat_id, row.coin, row.timeframe, row.exchange, None, None)
 
 
 REGIME_GLYPH = {
@@ -666,7 +690,22 @@ async def process_one_row(
             # `format_paywall_body` is now the walled-user body for EVERY push lane,
             # fed from the meter this bot actually enforces (see `quota.build_refusal_text`).
 
-            if call in ("BUY", "SELL"):
+            primary_conf = _maybe_int(tc_result.get("confidence"))
+            if call in ("BUY", "SELL") and is_repeat_call(row, call, primary_conf):
+                # Before the quota gate: a repeat is not a delivery, so it neither spends an
+                # alert nor announces a wall.
+                fetched["trade_call"] = "repeat_silent"
+                log_alert_event(
+                    "trade_call_repeat_silent",
+                    chat_id=row.chat_id,
+                    coin=row.coin,
+                    timeframe=row.timeframe,
+                    exchange=row.exchange,
+                    call=call,
+                    primary_confidence=primary_conf,
+                    last_sent_confidence=row.last_sent_confidence,
+                )
+            elif call in ("BUY", "SELL"):
                 # No 24h cap — only the 100/mo quota gate applies.
                 decision = evaluate_delivery(db, row.chat_id)
                 state = decision.state
@@ -723,7 +762,6 @@ async def process_one_row(
                     # stacks with a quota CTA). Marked below only when shown.
                     ref_nudge = referral_nudge_text(state, now=now) if not cta else ""
                     cta = cta or ref_nudge
-                    primary_conf = _maybe_int(tc_result.get("confidence"))
                     see_also = _pick_see_also(
                         tc_result.get("also_see"),
                         primary_confidence=primary_conf,
@@ -750,6 +788,10 @@ async def process_one_row(
                         # returned True; quota-exhausted notices (handled above) are
                         # operator UX nudges and are NOT recorded. source='watch'.
                         record_call_delivered(db, row.chat_id, "watch")
+                        db.set_watch_last_call(
+                            row.chat_id, row.coin, row.timeframe, row.exchange,
+                            call, primary_conf,
+                        )
                         db.increment_total_call_alerts(row.chat_id)
                         if cta:
                             db.increment_total_ctas_shown(row.chat_id)
@@ -776,12 +818,16 @@ async def process_one_row(
                             see_also_shown=see_also is not None,
                             primary_confidence=primary_conf,
                         )
-            # HOLD verdicts are silently absorbed — no message, no quota tick (per spec).
+            elif call == "HOLD":
+                # Silently absorbed — no message, no quota tick (per spec). It ends the call.
+                _forget_last_call(db, row)
         except McpError as e:
             mcp_failed = True
             log.warning(
                 json.dumps({"event": "mcp_get_trade_call_failed", "err": str(e)[:200]})
             )
+    else:
+        _forget_last_call(db, row)
 
     # OPS-BOT-DISPATCH-LATENCY-W1 CH1 — SERVICING the bucket is now conditional on the fetch
     # having actually happened. This call used to be unconditional and sat outside both
@@ -1063,6 +1109,7 @@ async def run_cycle(token: str, db_path: str, mcp_url: str | None, bypass_key: s
         counts["active_users"] = sched.stats["active_users"]
         for row in sched.skipped:
             tick.record(row, "skipped_exhausted")
+            _forget_last_call(db, row)
         for row in sched.deferred:
             tick.record(row, "deferred_budget")
 

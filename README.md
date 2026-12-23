@@ -13,7 +13,7 @@ Two kinds of alerts pushed to your watchlist, automatically:
 | Alert | Free? | Cadence |
 |---|---|---|
 | 📊 **Regime shifts** (`TRENDING_UP` / `TRENDING_DOWN` / `RANGING` / `VOLATILE`) | Counts toward your free **100 alerts/month** | Per chosen TF, fired only after 2 confirming cycles (no flap) |
-| 📈 **Trade calls** (BUY / SELL only — HOLD verdicts are silent) | Counts against your free **100 alerts/month** cap | Per chosen TF, real-time |
+| 📈 **Trade calls** (BUY / SELL only — HOLD verdicts are silent) | Counts against your free **100 alerts/month** cap | Per chosen TF, when the call is new, flips, or returns after a HOLD, or its confidence moves 10+ points |
 
 Free tier covers **all 720+ assets** and **all 11 timeframes** (1m → 1d). You pick what to watch — more assets + lower timeframes = faster quota burn.
 
