@@ -248,6 +248,34 @@ def test_the_bot_reads_once_a_minute_in_a_thread_of_its_own(
     assert did == ["read", 60, "line", "read", 60, "line", "read", 60, (True, True)]
 
 
+@pytest.mark.parametrize("step", ["refresh", "end_minute"])
+def test_the_reader_outlives_a_round_that_raises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, step: str
+) -> None:
+    did: list[Any] = []
+
+    def each(name: str) -> Any:
+        def run() -> None:
+            did.append(name)
+            if name == step and did.count(name) == 1:
+                raise RuntimeError(KEY)
+        return run
+
+    def sleep(seconds: float) -> None:
+        did.append(seconds)
+        if did.count(seconds) == 3:
+            raise _Stop
+
+    for name in ("refresh", "end_minute"):
+        monkeypatch.setattr(coin_names, name, each(name))
+    monkeypatch.setattr(coin_names.time, "sleep", sleep)
+    with pytest.raises(_Stop):
+        coin_names._read_each_minute()
+    # every round whole, and a minute between two reads, the failed one's too
+    assert did == ["refresh", 60, "end_minute", "refresh", 60, "end_minute", "refresh", 60]
+    assert caplog.messages == ['{"event": "coin_names_round_failed", "err": "RuntimeError"}']
+
+
 def test_without_the_key_there_is_no_reader(monkeypatch: pytest.MonkeyPatch, server: Server) -> None:
     monkeypatch.delenv("ALGOVAULT_INTERNAL_BYPASS_KEY")
     before = threading.active_count()
@@ -291,6 +319,81 @@ def test_the_file_is_replaced_in_one_step(
     assert _files(db_path) == [name]
     assert (Path(db_path).parent / name).read_bytes() == before
     assert not coin_names.on()
+
+
+#: a good answer that can be read and not written: `json.dump` gives up on its depth
+DEEP: Final = b'{"on":false,"x":' + b"[" * 1_500 + b"]" * 1_500 + b"}"
+
+
+def _in_file(db_path: str) -> Any:
+    (name,) = _files(db_path)  # and nothing beside it
+    return json.loads((Path(db_path).parent / name).read_bytes())["answer"]
+
+
+def test_an_answer_that_cannot_be_written_is_used_and_the_next_one_is_kept(
+    server: Server, db_path: str
+) -> None:
+    _read(server, DEEP, '"deep"')
+    _as_today()
+    assert _files(db_path) == []
+    _read(server, ROUTE)
+    assert coin_names.on() and _in_file(db_path) == ROUTE
+    _read(server, DEEP, '"deep"')
+    _as_today()
+    assert _in_file(db_path) == ROUTE
+    _read(server, OFF, '"off"')
+    assert _in_file(db_path) == OFF
+
+
+@pytest.mark.parametrize("step", ["mkstemp", "fdopen", "chmod", "replace"])
+def test_a_write_that_failed_is_made_good_at_the_next_read(
+    server: Server, db_path: str, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """The dispatcher and the digest live on the file: an answer that isn't in it is read whole
+    again, though the server still has the same one."""
+    _read(server, OFF, '"off"')
+
+    def fails(*_a: Any, **_k: Any) -> Any:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(coin_names.tempfile if step == "mkstemp" else coin_names.os, step, fails)
+        _read(server, ROUTE)
+    assert coin_names.on() and _in_file(db_path) == OFF
+    coin_names.refresh()
+    assert "If-None-Match" not in server.seen[-1].headers
+    assert coin_names.on() and _in_file(db_path) == ROUTE
+    coin_names.refresh()
+    assert server.seen[-1].headers["If-None-Match"] == '"on"'
+
+
+def test_a_clean_up_that_fails_raises_nothing(
+    server: Server, db_path: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fails(*_a: Any, **_k: Any) -> Any:
+        raise PermissionError("no")
+
+    monkeypatch.setattr(coin_names.os, "replace", fails)
+    monkeypatch.setattr(coin_names.Path, "unlink", fails)
+    with caplog.at_level(logging.INFO, "algovault_bot.coin_names"):
+        _read(server, ROUTE)
+    assert coin_names.on()
+    assert [json.loads(m)["event"] for m in caplog.messages] == [
+        "coin_names_file_not_written", "coin_names_read"]  # a good read all the same
+
+
+@pytest.mark.parametrize("step", ["_headers", "_referral_base", "_parse", "_keep"])
+def test_nothing_that_fails_in_a_read_leaves_it(
+    server: Server, db_path: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    step: str,
+) -> None:
+    def fails(*_a: Any) -> Any:
+        raise MemoryError(KEY)
+
+    monkeypatch.setattr(coin_names, step, fails)
+    _read(server, ROUTE)
+    assert coin_names.on() == (step == "_keep")  # what was read is used
+    assert caplog.messages == ['{"event": "coin_names_read_failed", "err": "MemoryError"}']
 
 
 def test_the_file_stands_beside_its_own_database_and_the_service_group_may_read_it(

@@ -11,11 +11,14 @@ A stored text never goes through `texts` first: `GOLD` on BINGX meant `XAUT` whe
 still does, though `GOLD` typed today is gold.
 
 With no table, or with one that says off, every look-up returns what it was given and every set is
-empty, so the bot does what it did before. The last good answer lies beside the database file:
-a read that fails leaves the table as it is. Nothing here raises into a caller.
+empty, so the bot does what it did before. Only the bot reads, once a minute (`keep_reading`). The
+last good answer lies beside the database file, and the dispatcher and the daily digest take that
+file (`use`): a server that is slow or silent delays no alert. A read that fails leaves the table
+as it is. Nothing here raises into a caller.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -23,7 +26,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -123,18 +126,19 @@ def use(db_path: str | None = None) -> None:
 
 
 def refresh() -> None:
-    """One read of the route with the last ETag. Anything but a good answer changes nothing.
+    """One read of the route with the last ETag. Anything but a good answer changes nothing, and
+    nothing that fails here is raised.
 
     Only an error's TYPE is logged: httpx and the codecs quote the header they refuse, and that
     header is the internal key.
     """
     global _state
-    headers = _headers()
-    if headers is None:
-        return
-    if etag := _state[1]:
-        headers["If-None-Match"] = etag
     try:
+        headers = _headers()
+        if headers is None:
+            return
+        if etag := _state[1]:
+            headers["If-None-Match"] = etag
         r = httpx.get(f"{_referral_base()}{ROUTE}", headers=headers, timeout=HTTP_TIMEOUT)
         if r.status_code == 304:
             return
@@ -143,12 +147,14 @@ def refresh() -> None:
             return
         answer = r.json()
         table, etag = _parse(answer), r.headers.get("etag")
+        # in use at once; its ETag only once it is in the file: until then each read asks for the
+        # whole answer, because the other processes have nothing but the file
+        _state = (table, None)
+        if _keep(answer, etag):
+            _state = (table, etag)
+        log.info('{"event": "coin_names_read", "on": %s, "hour": "%s"}', json.dumps(table.on), table.hour)
     except Exception as err:  # noqa: BLE001 — a slow, failed or broken read keeps the last table
         log.warning('{"event": "coin_names_read_failed", "err": "%s"}', type(err).__name__)
-        return
-    _state = (table, etag)
-    log.info('{"event": "coin_names_read", "on": %s, "hour": "%s"}', json.dumps(table.on), table.hour)
-    _keep(answer, etag)
 
 
 def keep_reading() -> None:
@@ -161,15 +167,24 @@ def keep_reading() -> None:
 
 def _read_each_minute() -> None:
     while True:
-        refresh()
+        _survive(refresh)
         time.sleep(READ_EVERY_S)
-        end_minute()
+        _survive(end_minute)
 
 
-def _keep(answer: Any, etag: str | None) -> None:
-    """Write the answer beside the old one, then put it in its place in one step."""
+def _survive(step: Callable[[], None]) -> None:
+    """One step of the reader's round. Nothing starts a second reader, so none may end this one."""
+    try:
+        step()
+    except Exception as err:  # noqa: BLE001 — the next minute runs whatever happened in this one
+        log.warning('{"event": "coin_names_round_failed", "err": "%s"}', type(err).__name__)
+
+
+def _keep(answer: Any, etag: str | None) -> bool:
+    """Write the answer beside the old one, then put it in its place in one step. False: it isn't
+    in the file, which is as it was."""
     if _db_path is None:
-        return
+        return False
     target, new = _file(_db_path), None
     try:
         fd, new = tempfile.mkstemp(dir=target.parent, prefix=f"{target.name}.")
@@ -177,10 +192,13 @@ def _keep(answer: Any, etag: str | None) -> None:
             json.dump({"etag": etag, "answer": answer}, f, separators=(",", ":"))
         os.chmod(new, 0o640)
         os.replace(new, target)
-    except OSError as err:
+        return True
+    except Exception as err:  # noqa: BLE001 — not only the disk: an answer too deep to write, too
         log.warning('{"event": "coin_names_file_not_written", "err": "%s"}', type(err).__name__)
         if new is not None:
-            Path(new).unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                Path(new).unlink(missing_ok=True)
+        return False
 
 
 # ── the look-ups ─────────────────────────────────────────────────────────────

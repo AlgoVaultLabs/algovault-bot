@@ -169,7 +169,7 @@ def digest_keyboard(top3: list[dict[str, Any]]) -> InlineKeyboardMarkup | None:
     """One watch button per top-3 digest setup. None when there are no setups.
 
     TG-COIN-NAMES-W1: the daily digest's own process has no other way in, so its names are read
-    here (from the file the dispatcher keeps) and its record is written here."""
+    here (from the file the bot keeps) and its record is written here."""
     coin_names.use()
     rows: list[list[InlineKeyboardButton]] = []
     for s in top3:

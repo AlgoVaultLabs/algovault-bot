@@ -1457,9 +1457,9 @@ def main() -> None:
     db_path = os.environ.get("ALGOVAULT_BOT_DB_PATH", DEFAULT_DB_PATH)
     mcp_url = os.environ.get("ALGOVAULT_MCP_URL", "http://127.0.0.1:3000/mcp")
 
-    # TG-COIN-NAMES-W1: the names come first, and what went out by them is the run's last line
+    # TG-COIN-NAMES-W1: the names come from the file the bot keeps, so a slow server delays no
+    # alert; what went out by them is the run's last line
     coin_names.use(db_path)
-    coin_names.refresh()
     try:
         _run(token, db_path, mcp_url, bypass_key)
     finally:

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
+import httpx
 import pytest
 from telegram import Update
 
@@ -91,6 +92,7 @@ class Run:
     cards: list[Any] = field(default_factory=list)
     captions: list[str] = field(default_factory=list)
     logged: list[str] = field(default_factory=list)
+    read: list[str] = field(default_factory=list)  # what it asked the route: nothing
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     ledger: list[tuple[Any, ...]] = field(default_factory=list)
     kept: list[tuple[Any, ...]] = field(default_factory=list)
@@ -177,6 +179,16 @@ def _connect_at(epoch: int, connect: Callable[[str], sqlite3.Connection]) -> Any
     return made
 
 
+def _no_route(asked: list[str]) -> Any:
+    """A server that is down for every plain request. It notes those for the names."""
+    def get(url: str, **_k: Any) -> Any:
+        if url.endswith(coin_names.ROUTE):
+            asked.append(url)
+        raise httpx.ConnectError("the server is down")
+
+    return get
+
+
 def _dispatch(path: Path, rows: list[Row], *, on: bool) -> Run:
     """`main()`, as the timer starts it, with Telegram, the server and the clock stood in for."""
     run = Run()
@@ -211,7 +223,7 @@ def _dispatch(path: Path, rows: list[Row], *, on: bool) -> Run:
             return found
 
         mp.setattr(Database, "list_due_watches", due)
-        mp.setattr(coin_names, "refresh", lambda: run.logged.append("read"))
+        mp.setattr(coin_names.httpx, "get", _no_route(run.read))
         mp.setattr(mcp_client, "McpClient", lambda _cfg: server)
         mp.setattr(alert_engine, "_push", push)
         mp.setattr(alert_engine, "_push_photo", push_photo)
@@ -339,12 +351,35 @@ def test_the_audit_gives_both_runs_the_same_verdict_and_no_fault(
 
 
 def test_the_run_ends_with_what_it_showed(runs: dict[bool, Run]) -> None:
-    assert _records(runs[False].logged) == []
+    assert _records(runs[False].logged) == [] and runs[False].read == runs[True].read == []
     run = runs[True]
-    assert run.logged[0] == "read"  # the table is read first
     want = _printed(run.coins())
     assert want["shown"] > 5_000 and len(want["unnamed"]) == 50 and want["unnamed_more"] > 100
     assert _records(run.logged) == [want] and json.loads(run.logged[-1]) == want
+
+
+@pytest.mark.parametrize("table", ["on", "off", "no file"])
+def test_a_run_never_asks_the_route_and_takes_the_file(tmp_path: Path, table: str) -> None:
+    """A slow or silent server delays no alert: the bot reads, the run takes the file it keeps."""
+    path = tmp_path / "state.db"
+    _seed(path, [("BINGX", "GOLD")])
+    if table == "off":
+        turn_on(path, {"on": False})
+    run = _dispatch(path, [("BINGX", "GOLD")], on=table == "on")
+    assert run.read == []
+    assert run.asked == [("get_trade_call", "XAUT" if table == "on" else "GOLD", "BINGX")]
+    assert run.coins()[:1] == ["XAUT" if table == "on" else "GOLD"]
+    assert [r[5] for r in run.ledger] == ["serviced"]
+
+
+def test_mutation_proof_a_run_that_reads_for_itself_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "state.db"
+    _seed(path, [("BINGX", "GOLD")])
+    use = coin_names.use
+    monkeypatch.setattr(coin_names, "use", lambda db: (use(db), coin_names.refresh()))
+    assert len(_dispatch(path, [("BINGX", "GOLD")], on=False).read) == 1
 
 
 def test_a_run_that_crashes_still_says_what_it_showed(
@@ -358,7 +393,6 @@ def test_a_run_that_crashes_still_says_what_it_showed(
                        "ALGOVAULT_BOT_DB_PATH": db.path}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(alert_engine, "run_cycle", crash)
-    monkeypatch.setattr(coin_names, "refresh", lambda: None)
     with caplog.at_level(logging.INFO), pytest.raises(RuntimeError):
         alert_engine.main()
     assert [r["shown"] for r in _records(caplog.messages)] == [1]
