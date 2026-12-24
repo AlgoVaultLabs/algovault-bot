@@ -31,7 +31,7 @@ from telegram.error import Forbidden, TelegramError
 
 from datetime import datetime, timezone
 
-from . import fetch_budget, outbound
+from . import coin_names, fetch_budget, outbound
 from .alert_image import SeeAlsoCell, TradeCallView, render_trade_call_card
 from .capabilities import rank_label  # SCAN-RANKBY-W1: shared lens display label
 from .caption import compose_caption, format_verdict_caption_line
@@ -1027,6 +1027,34 @@ class DispatchTick:
                 log.warning("dispatch ledger prune failed: %s", e)
 
 
+def join_twins(db: Database) -> None:
+    """TG-COIN-NAMES-W1: two watches of one chat, timeframe and exchange that show one name are one
+    contract; one of them reached nothing before the server's switch. The row whose text is the
+    contract's own stays (else the oldest) and takes both alert types; the other goes whole into
+    the log. Without a table no two rows show one name. Never raises: the run goes on as it is."""
+    if not coin_names.on():
+        return
+    try:
+        shown: dict[tuple[int, str, str, str], list[str]] = {}
+        for r in db.list_all_watches():
+            chat_id, coin, tf, exchange = r["chat_id"], r["coin"], r["timeframe"], r["exchange"]
+            key = (chat_id, tf, exchange, coin_names.name(coin, exchange))
+            shown.setdefault(key, []).append(coin)
+        for (chat_id, tf, exchange, name), texts in shown.items():
+            own = coin_names.stored(name, exchange)
+            keep = own if own in texts else texts[0]
+            for gone in texts:
+                if gone == keep:
+                    continue
+                removed = db.join_watches(chat_id, tf, exchange, keep=keep, gone=gone)
+                if removed is not None:
+                    log.info(json.dumps({
+                        "event": "watch_twin_joined", "name": name, "kept": keep, "removed": removed,
+                    }))
+    except Exception as e:  # noqa: BLE001 — a twin left for the next run costs one spare fetch
+        log.warning(json.dumps({"event": "watch_twin_join_failed", "err": str(e)[:200]}))
+
+
 async def run_cycle(token: str, db_path: str, mcp_url: str | None, bypass_key: str) -> dict[str, int]:
     """One cron-fire cycle. Routes due rows through the C2 fetch budget
     (skip-exhausted → fair-share round-robin → TF-priority → deadline guard) so
@@ -1036,6 +1064,7 @@ async def run_cycle(token: str, db_path: str, mcp_url: str | None, bypass_key: s
     bot = Bot(token=token)
 
     now_epoch = int(time.time())
+    join_twins(db)
     due_rows_raw = db.list_due_watches(now_epoch, TF_SECONDS)
     due_rows = [_row_from_sqlite(r) for r in due_rows_raw]
 

@@ -82,6 +82,9 @@ def build_watch_conversation(
             return {}
         return ctx.user_data.setdefault(_UD, {})
 
+    def _shown(ctx: ContextTypes.DEFAULT_TYPE) -> str:
+        return coin_names.show_typed(str(_pick(ctx).get("coin")))
+
     async def _send_coin_grid(send: Callable[..., Awaitable[Any]]) -> int:
         coins = get_popular_coins() or list(keyboards.FALLBACK_POPULAR_COINS)
         await send(messages.WATCH_COIN_PROMPT, reply_markup=keyboards.coin_grid_kb(coins, "wz"))
@@ -142,11 +145,12 @@ def build_watch_conversation(
         if q is None or q.data is None:
             return W_COIN
         await q.answer()
-        _pick(ctx)["coin"] = q.data.split(":", 2)[2]
+        # a grid sent before the names came holds an old text; a button names no exchange
+        _pick(ctx)["coin"] = coin_names.name(q.data.split(":", 2)[2])
         if (done := await _coin_given(update, ctx, _pick(ctx)["coin"])) is not None:
             return done
         await q.edit_message_text(
-            messages.watch_tf_prompt(_pick(ctx)["coin"]),
+            messages.watch_tf_prompt(_shown(ctx)),
             reply_markup=keyboards.tf_grid_kb("wz", push_only=True),
         )
         return W_TF
@@ -183,7 +187,8 @@ def build_watch_conversation(
         if (done := await _coin_given(update, ctx, coin)) is not None:
             return done
         await update.message.reply_text(
-            messages.watch_tf_prompt(coin), reply_markup=keyboards.tf_grid_kb("wz", push_only=True)
+            messages.watch_tf_prompt(_shown(ctx)),
+            reply_markup=keyboards.tf_grid_kb("wz", push_only=True),
         )
         return W_TF
 
@@ -201,7 +206,7 @@ def build_watch_conversation(
             _pick(ctx).clear()
             return ConversationHandler.END
         await q.edit_message_text(
-            f"📈 {_pick(ctx).get('coin')} · {_pick(ctx)['tf']} — pick an exchange:",
+            f"📈 {_shown(ctx)} · {_pick(ctx)['tf']} — pick an exchange:",
             reply_markup=keyboards.exchange_grid_kb("wz"),
         )
         return W_EXCHANGE
@@ -244,7 +249,7 @@ def build_watch_conversation(
             return W_EXCHANGE
         await q.answer()
         await q.edit_message_text(
-            messages.watch_tf_prompt(str(_pick(ctx).get("coin"))),
+            messages.watch_tf_prompt(_shown(ctx)),
             reply_markup=keyboards.tf_grid_kb("wz", push_only=True),
         )
         return W_TF
@@ -255,7 +260,7 @@ def build_watch_conversation(
             return W_MODE
         await q.answer()
         await q.edit_message_text(
-            f"📈 {_pick(ctx).get('coin')} · {_pick(ctx).get('tf')} — pick an exchange:",
+            f"📈 {_shown(ctx)} · {_pick(ctx).get('tf')} — pick an exchange:",
             reply_markup=keyboards.exchange_grid_kb("wz"),
         )
         return W_EXCHANGE

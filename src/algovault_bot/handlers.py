@@ -351,6 +351,15 @@ def _batch_threshold() -> int:
         return batch.DEFAULT_BATCH_CONFIRM_THRESHOLD
 
 
+def _watched_texts(db: Database, chat_id: int) -> dict[tuple[str, str, str], str]:
+    """TG-COIN-NAMES-W1: (name shown, timeframe, exchange) → the stored text of the watch this
+    chat has there. Another word for the same contract is that watch, not a second one."""
+    return {
+        (coin_names.name(r["coin"], r["exchange"]), r["timeframe"], r["exchange"]): r["coin"]
+        for r in db.list_watches(chat_id)
+    }
+
+
 def _commit_watch_combos(
     db: Database,
     chat_id: int,
@@ -364,20 +373,25 @@ def _commit_watch_combos(
     """Insert a batch of combos (idempotent). Preflights each DISTINCT new coin
     ONCE (never per combo — avoids the 41K-preflight trap on `all all all`);
     universe-sourced coins (`all` / Top-N) skip preflight (known-valid). On a
-    rejected coin, nothing is inserted and the error is returned."""
-    if not skip_preflight:
-        existing = {
-            (r["coin"], r["timeframe"], r["exchange"]) for r in db.list_watches(chat_id)
-        }
-        new_combos = [c for c in combos if c not in existing]
-        checked: set[str] = set()
-        for coin, tf, exch in new_combos:
-            if coin in checked:
-                continue
-            checked.add(coin)
-            err = _validate_symbol(coin, tf, exch)
+    rejected coin, nothing is inserted and the error is returned.
+
+    TG-COIN-NAMES-W1: each word is saved as the text it reaches its contract by on that exchange,
+    so two words for one contract are one row; the preflight gets the word."""
+    watched = _watched_texts(db, chat_id)
+    rows: dict[tuple[str, str, str], None] = {}
+    shown: set[str] = set()
+    checked: set[str] = set()
+    for word, tf, exch in combos:
+        text = coin_names.stored(word, exch)
+        name = coin_names.name(text, exch)
+        if not skip_preflight and word not in checked and (name, tf, exch) not in watched:
+            checked.add(word)
+            err = _validate_symbol(word, tf, exch)
             if err:
                 return err
+        rows[watched.get((name, tf, exch), text), tf, exch] = None
+        shown.add(name)
+    words, combos = combos, list(rows)
 
     inserted = db.add_watch_batch(chat_id, combos, alert_type)
 
@@ -399,17 +413,20 @@ def _commit_watch_combos(
     if len(combos) == 1:
         # TG-BUTTON-UX-W1: persistent confirmation card (shared renderer) + coverage nudge.
         coin, tf, exch = combos[0]
+        name = coin_names.show_typed(words[0][0], exch)
         base = messages.format_subscription_confirmation(
-            "watch", coin=coin, tf=tf, exchange=exch, mode=alert_type,
+            "watch", coin=name, tf=tf, exchange=exch, mode=alert_type,
             monthly_total=resolve_ladder(db).free_monthly,
         )
         try:
             est = compute_coverage_estimate(coin, tf, exch)
-            return base + format_nudge(coin, tf, exch, est)
+            return base + format_nudge(name, tf, exch, est)
         except Exception as exc:  # noqa: BLE001 — bot must never crash on nudge failure
             log.warning("coverage nudge failed for %s %s %s: %s", coin, tf, exch, exc)
             return base
-    return messages.batch_watch_added_message(len(combos), n_coins, n_tfs, n_exch, alert_type)
+    return messages.batch_watch_added_message(
+        len(combos), min(n_coins, len(shown)), n_tfs, n_exch, alert_type
+    )
 
 
 # ── pure handlers ──────────────────────────────────────────────
@@ -739,7 +756,8 @@ def handle_regime(
     if not result.get("regime"):
         return messages.symbol_unknown_message(coin, exchange)
     consume_quota(db, chat_id, units=1)
-    return _format_regime_reply(coin, regime_tf, exchange, result, asked_tf=timeframe)
+    shown = coin_names.show_typed(coin, exchange)
+    return _format_regime_reply(shown, regime_tf, exchange, result, asked_tf=timeframe)
 
 
 def _format_call_reply(
@@ -795,7 +813,7 @@ def handle_call(
                 "call", state, resolve_ladder(db), db.get_acquisition_source(chat_id), lang_code
             )
         consume_quota(db, chat_id, units=1)
-    return _format_call_reply(coin, timeframe, exchange, result)
+    return _format_call_reply(coin_names.show_typed(coin, exchange), timeframe, exchange, result)
 
 
 # ── /funding — cross-venue funding-rate arbitrage (scan_funding_arb) ──────
@@ -1049,7 +1067,9 @@ class WatchSpec:
 
     @property
     def coin_label(self) -> str:
-        return batch.ALL_TOKEN if self.coins_is_all else ", ".join(self.coins or ())
+        if self.coins_is_all:
+            return batch.ALL_TOKEN
+        return ", ".join(coin_names.show_typed(c) for c in self.coins or ())
 
     def raw(self, dim: str) -> str:
         """The pending spec's raw form of one dimension (`commit_watch_batch` re-parses it)."""
@@ -1166,11 +1186,16 @@ def handle_unwatch(
     db.upsert_subscriber(chat_id, username, lang_code)
 
     removes, coins, only = read_unwatch(args, watched_coins(db, chat_id))
+    if removes and not coins:
+        return BatchReply(messages.batch_unwatch_message(
+            db.remove_watch_batch(chat_id, timeframe=only.timeframe, exchange=only.exchange)
+        ))
     if removes:
+        # TG-COIN-NAMES-W1: each word against the watches as they stood when it was sent
+        rows = db.list_watches(chat_id)
         removed = sum(
-            db.remove_watch_batch(chat_id, coin=coin, timeframe=only.timeframe,
-                                  exchange=only.exchange)
-            for coin in (coins or (None,))
+            db.remove_watch(chat_id, r["coin"], r["timeframe"], r["exchange"])
+            for coin in coins for r in replace(only, coin=coin).among(rows)
         )
         return BatchReply(messages.batch_unwatch_message(removed))
     return remove_picker.watch_picker(
@@ -1305,8 +1330,12 @@ def notifications_choice(args: Sequence[str]) -> bool | None:
 
 
 def watched_coins(db: Database, chat_id: int) -> frozenset[str]:
-    """Every coin this chat watches: the coin list /unwatch reads its words against."""
-    return frozenset(str(r["coin"]).upper() for r in db.list_watches(chat_id))
+    """Every coin this chat watches, by the name it shows and by its stored text: the coin list
+    /unwatch reads its words against."""
+    return frozenset(
+        str(coin).upper() for r in db.list_watches(chat_id)
+        for coin in (coin_names.name(r["coin"], r["exchange"]), r["coin"])
+    )
 
 
 def handle_unwatchall(
@@ -1354,7 +1383,7 @@ def handle_list(db: Database, chat_id: int, username: str | None, lang_code: str
             messages.list_summary_message(
                 [
                     {
-                        "coin": r["coin"],
+                        "coin": coin_names.name(r["coin"], r["exchange"]),
                         "timeframe": r["timeframe"],
                         "exchange": r["exchange"],
                         "alert_type": r["alert_type"],
@@ -1376,7 +1405,7 @@ def handle_list(db: Database, chat_id: int, username: str | None, lang_code: str
         except Exception as exc:  # noqa: BLE001 — bot must never crash on nudge failure
             log.warning("coverage nudge failed for /list row %s: %s", r, exc)
         enriched_rows.append({
-            "coin": r["coin"],
+            "coin": coin_names.show(r["coin"], r["exchange"]),
             "timeframe": r["timeframe"],
             "exchange": r["exchange"],
             "alert_type": r["alert_type"],
@@ -1435,6 +1464,9 @@ def handle_adoption_watch_tap(
         return None
     coin, tf, exch, source = parsed
     db.upsert_subscriber(chat_id, username, lang_code)
+    # TG-COIN-NAMES-W1: the button holds a stored text; a watch that shows its name is that watch.
+    name = coin_names.show(coin, exch)
+    coin = _watched_texts(db, chat_id).get((name, tf, exch), coin)
     created = db.add_watch(chat_id, coin, tf, exch, DEFAULT_ALERT_TYPE)
     adoption.emit_watch_created(chat_id, coin, tf, exch, source, created)
     if source == adoption.SOURCE_ONBOARDING and db.get_first_watch_nudge_sent_at(chat_id) is None:
@@ -1442,8 +1474,8 @@ def handle_adoption_watch_tap(
             chat_id, datetime.now(timezone.utc).isoformat(timespec="seconds")
         )
     if created:
-        return f"✅ Watching {coin} {tf} on {exch} — I'll ping you when the verdict flips."
-    return f"👁 You're already watching {coin} {tf} on {exch}."
+        return f"✅ Watching {name} {tf} on {exch} — I'll ping you when the verdict flips."
+    return f"👁 You're already watching {name} {tf} on {exch}."
 
 
 def handle_adoption_scanwatch_tap(
@@ -1508,7 +1540,7 @@ def adoption_watch_confirmation_card(data: str, monthly_total: int) -> str | Non
         return None
     coin, tf, exch, _source = parsed
     return messages.format_subscription_confirmation(
-        "watch", coin=coin, tf=tf, exchange=exch, mode=DEFAULT_ALERT_TYPE,
+        "watch", coin=coin_names.show(coin, exch), tf=tf, exchange=exch, mode=DEFAULT_ALERT_TYPE,
         monthly_total=monthly_total,
     )
 
@@ -2570,8 +2602,14 @@ def register_handlers(app: Application, db: Database) -> None:
         commit_watch=lambda chat_id, coin, tf, exch, mode: _commit_watch_combos(
             db, chat_id, [(coin, tf, exch)], 1, 1, 1, mode, skip_preflight=True
         ),
-        get_popular_coins=lambda: list(keyboards.WATCH_QUICKPICKS),
-        get_universe=asset_universe.get_asset_universe,
+        get_popular_coins=lambda: list(
+            dict.fromkeys(coin_names.show(c) for c in keyboards.WATCH_QUICKPICKS)
+        ),
+        # the list, then every other word that is a coin (a recorded name inside a row, an old
+        # text): from the cache that read just warmed, never a second fetch
+        get_universe=lambda: [
+            *asset_universe.get_asset_universe(), *(asset_universe.warm_coins() or ())
+        ],
     ))
     app.add_handler(CommandHandler("unwatch", _unwatch))
     app.add_handler(CommandHandler("unwatchall", _unwatchall))

@@ -35,6 +35,7 @@ import time
 from datetime import date
 from typing import Any, Literal, TypedDict
 
+from . import asset_universe, coin_names
 from .mcp_client import McpClient, McpError, from_env
 
 log = logging.getLogger(__name__)
@@ -128,6 +129,19 @@ def _classify_band(coin_total: int, venue_tf_per_day: float) -> Band:
     return "busy"
 
 
+def _asset_row(by_asset: dict[str, Any], text: str, exchange: str) -> dict[str, Any]:
+    """TG-COIN-NAMES-W1: the public list's row for a stored text, first hit: the contract's name as
+    a row, that name in a row's `coins`, then the text itself the same two ways. The list has one
+    row per recorded name before the server's switch and one per asset from it on."""
+    for word in dict.fromkeys((coin_names.name(text, exchange), text)):
+        if word in by_asset:
+            return by_asset[word] or {}
+        for asset, row in by_asset.items():
+            if word in asset_universe.recorded_names(asset, row):
+                return dict(row)
+    return {}
+
+
 def compute_coverage_estimate(
     coin: str,
     tf: str,
@@ -144,6 +158,8 @@ def compute_coverage_estimate(
     (exchange × tf), NOT per-coin. The signal-performance resource doesn't
     expose 3D breakdown (coin × tf × exchange); we use venue+TF as the
     dominant activity signal and coin_total as a coin-quality hint.
+
+    ``coin`` is the watch's stored text (`_asset_row` finds its row in either shape of the list).
     """
     perf = _fetch_perf(mcp)
     if perf is None:
@@ -156,7 +172,7 @@ def compute_coverage_estimate(
             available=False,
         )
 
-    coin_data = (perf.get("byAsset") or {}).get(coin) or {}
+    coin_data = _asset_row(perf.get("byAsset") or {}, coin, exchange)
     coin_total = int(coin_data.get("count") or 0)
     coin_tier = coin_data.get("tier")
     if coin_tier is not None:

@@ -1506,6 +1506,47 @@ class Database:
             )
             return list(cur.fetchall())
 
+    def list_all_watches(self) -> list[sqlite3.Row]:
+        """TG-COIN-NAMES-W1: every chat's watches, the key only, oldest first."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT chat_id, coin, timeframe, exchange FROM watchlists ORDER BY added_at, rowid"
+            )
+            return list(cur.fetchall())
+
+    def join_watches(
+        self, chat_id: int, timeframe: str, exchange: str, *, keep: str, gone: str
+    ) -> dict[str, object] | None:
+        """TG-COIN-NAMES-W1: two rows of one chat, timeframe and exchange that are one contract
+        become the row ``keep``, which takes both alert types. Returns the removed row, every
+        column of it, or None when either row is no longer there (then nothing changes). One
+        transaction: the bot service removes and adds rows while the dispatcher runs."""
+        where = "WHERE chat_id = ? AND coin = ? AND timeframe = ? AND exchange = ?"
+        with self._cursor() as cur:
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                rows = [
+                    cur.execute(
+                        f"SELECT * FROM watchlists {where}", (chat_id, coin, timeframe, exchange)
+                    ).fetchone()
+                    for coin in (keep, gone)
+                ]
+                if keep == gone or None in rows:
+                    cur.execute("ROLLBACK")
+                    return None
+                kept, removed = rows
+                if kept["alert_type"] != removed["alert_type"]:
+                    cur.execute(
+                        f"UPDATE watchlists SET alert_type = 'both' {where}",
+                        (chat_id, keep, timeframe, exchange),
+                    )
+                cur.execute(f"DELETE FROM watchlists {where}", (chat_id, gone, timeframe, exchange))
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return dict(removed)
+
     def count_watches(self, chat_id: int) -> int:
         with self._cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM watchlists WHERE chat_id = ?", (chat_id,))

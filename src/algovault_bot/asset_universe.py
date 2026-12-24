@@ -84,8 +84,9 @@ def _by_asset(mcp: McpClient | None) -> dict[str, Any]:
 
 
 def get_asset_universe(mcp: McpClient | None = None) -> list[str]:
-    """Return the `all`-coins universe (sorted asset symbols). Empty on failure."""
-    return sorted(_by_asset(mcp).keys())
+    """Return the `all`-coins universe (sorted asset symbols): the table's usual names when there
+    is one, else the public list's rows. Empty on failure."""
+    return sorted(coin_names.names() if coin_names.on() else _by_asset(mcp))
 
 
 #: TG-FORGIVING-W1 — the longest a typed command waits for the coin list when the cache is cold.
@@ -151,7 +152,8 @@ def coin_list(timeout_s: float | None = None) -> frozenset[str] | None:
 
 
 def get_top_assets(n: int, mcp: McpClient | None = None) -> list[str]:
-    """Return the n most-active assets, ranked by lifetime signal count desc."""
+    """Return the n most-active assets, ranked by lifetime signal count desc: n different coins,
+    each by its usual name when there is a table."""
     by_asset = _by_asset(mcp)
     if not by_asset:
         return []
@@ -163,4 +165,4 @@ def get_top_assets(n: int, mcp: McpClient | None = None) -> list[str]:
             return 0
 
     ranked = sorted(by_asset.items(), key=_count, reverse=True)
-    return [coin for coin, _ in ranked[: max(0, n)]]
+    return list(dict.fromkeys(coin_names.name(coin) for coin, _ in ranked))[: max(0, n)]

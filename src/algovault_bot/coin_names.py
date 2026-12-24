@@ -208,6 +208,16 @@ def name(text: str, exchange: str | None = None) -> str:
     return _find(text, exchange) or text
 
 
+def show(text: str, exchange: str | None = None) -> str:
+    """`name`, for a coin that goes out in a message or on a button."""
+    return name(text, exchange)
+
+
+def show_typed(word: str, exchange: str | None = None) -> str:
+    """The same for a word somebody typed: the name of the contract it reaches there."""
+    return show(word if exchange is None else stored(word, exchange), exchange)
+
+
 def _find(text: str, exchange: str | None) -> str | None:
     """The name, or None when there is none to give."""
     table = _state[0]

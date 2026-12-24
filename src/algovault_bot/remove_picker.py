@@ -27,11 +27,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Sequence
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from . import messages
+from . import coin_names, messages
 from .capabilities import rank_label
 
 if TYPE_CHECKING:  # pragma: no cover — types only
@@ -71,10 +71,17 @@ class WatchFilter:
     def __bool__(self) -> bool:
         return any((self.coin, self.timeframe, self.exchange))
 
-    def keeps(self, row: Any) -> bool:
-        return all(want is None or row[col] == want for col, want in (
-            ("coin", self.coin), ("timeframe", self.timeframe), ("exchange", self.exchange)
-        ))
+    def among(self, rows: Sequence[Any]) -> list[Any]:
+        """The watches it names of ``rows``, ALL of one chat's. TG-COIN-NAMES-W1: its coin is the
+        name a watch shows; when none of them shows it, the text one is stored as."""
+        coins = [coin_names.name(r["coin"], r["exchange"]) for r in rows]
+        if self.coin not in coins:
+            coins = [r["coin"] for r in rows]
+        return [
+            r for r, coin in zip(rows, coins, strict=True)
+            if self.coin in (None, coin) and self.timeframe in (None, r["timeframe"])
+            and self.exchange in (None, r["exchange"])
+        ]
 
     def suffix(self) -> str:
         return f"|{self.coin or ''},{self.timeframe or ''},{self.exchange or ''}" if self else ""
@@ -189,7 +196,7 @@ def watch_picker(
     if not rows:
         return Picker(_with_notice(notice, messages.unwatch_picker_empty_message()))
     if only:
-        matching = [r for r in rows if only.keeps(r)]
+        matching = only.among(rows)
         if not matching:
             return watch_picker(db, chat_id, page, notice_if_none or notice)
         rows = matching
@@ -199,7 +206,8 @@ def watch_picker(
         data = encode_watch_rm(r["coin"], r["timeframe"], r["exchange"], page, only)
         if data is None:
             continue  # not representable as a button; still removable by typing
-        label = f"🗑 {r['coin']} · {r['timeframe']} · {r['exchange']}"
+        coin = coin_names.show(r["coin"], r["exchange"])
+        label = f"🗑 {coin} · {r['timeframe']} · {r['exchange']}"
         keyboard.append([InlineKeyboardButton(label, callback_data=data)])
     nav = _nav_row("rmwp", page, n_pages, only.suffix() if only else "")
     if nav:
@@ -215,7 +223,7 @@ def tap_remove_watch(db: Database, chat_id: int, data: str) -> Picker:
     coin, timeframe, exchange, page = key
     removed = db.remove_watch(chat_id, coin, timeframe, exchange)
     notice = (
-        messages.watch_removed_message(coin, timeframe, exchange)
+        messages.watch_removed_message(coin_names.show(coin, exchange), timeframe, exchange)
         if removed else messages.watch_already_removed_message()
     )
     return watch_picker(db, chat_id, page, notice, only=decode_watch_filter(data))

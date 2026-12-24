@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from . import coin_names
 from .log_setup import log_alert_event
 from .scan_digest import render_scan_digest_line
 from .validators import DEFAULT_EXCHANGE, EXCHANGES
@@ -145,9 +146,12 @@ def parse_scanwatch_callback(data: str) -> str | None:
 # ── Inline keyboards (pure) ──────────────────────────────────────────────────
 
 def _watch_button(coin: str, timeframe: str, exchange: str, source: str) -> InlineKeyboardButton:
+    # TG-COIN-NAMES-W1: the label is the coin's usual name; the button names an exchange, so its
+    # data holds the text the watch is stored as, as a button sent before the switch does.
+    text = coin_names.stored(coin.upper(), exchange)
     return InlineKeyboardButton(
-        f"👁 Watch {coin.upper()} {timeframe}",
-        callback_data=build_watch_callback(coin, timeframe, exchange, source),
+        f"👁 Watch {coin_names.show(text, exchange)} {timeframe}",
+        callback_data=build_watch_callback(text, timeframe, exchange, source),
     )
 
 

@@ -436,15 +436,16 @@ def _enc(value: float | None) -> str:
 
 def encode(act: str, draft: Draft) -> str:
     """`chk:<act>:<coin>:<side>:<size>:<leverage>:<stop>`; `-` for a missing coin or side, `0`
-    for no leverage or no stop."""
+    for no leverage or no stop. No exchange, so the coin is its usual name (TG-COIN-NAMES-W1)."""
     return ":".join([
-        "chk", act, draft.coin or "-", _SIDE_CODE.get(draft.side or "", "-"),
+        "chk", act, coin_names.name(draft.coin or "-"), _SIDE_CODE.get(draft.side or "", "-"),
         _enc(draft.size_usd), _enc(draft.leverage), _enc(draft.stop_pct),
     ])
 
 
 def decode(data: str | None) -> tuple[str, Draft] | None:
-    """The inverse of `encode`, refusing anything it did not mint (a forged or stale payload)."""
+    """The inverse of `encode`, refusing anything it did not mint (a forged or stale payload). A
+    button sent before the names came holds an old text: it reads as its name."""
     parts = (data or "").split(":")
     if len(parts) != 7 or parts[0] != "chk" or parts[1] not in _ACTS:
         return None
@@ -460,7 +461,8 @@ def decode(data: str | None) -> tuple[str, Draft] | None:
     stop_v = None if stop == "0" else _in_range("stop", _number(stop))
     if size_v is None or (lev != "0" and lev_v is None) or (stop != "0" and stop_v is None):
         return None
-    return act, Draft(coin_ok, _CODE_SIDE.get(side), size_v, lev_v, stop_v)
+    named = None if coin_ok is None else coin_names.name(coin_ok)
+    return act, Draft(named, _CODE_SIDE.get(side), size_v, lev_v, stop_v)
 
 
 # ── the result ───────────────────────────────────────────────────────────────────────────────
@@ -538,7 +540,8 @@ def read_answer(answer: Any) -> CheckOutcome:
 
 def _headline(req: CheckRequest, res: CheckResult) -> str:
     return messages.check_headline(
-        res.decision, req.coin, req.side, req.size_usd, req.leverage, req.stop_pct, res.hold_hours
+        res.decision, coin_names.show_typed(req.coin), req.side, req.size_usd, req.leverage,
+        req.stop_pct, res.hold_hours,
     )
 
 
@@ -656,14 +659,15 @@ def _with(draft: Draft, field: Field, value: float | None) -> Draft:
 
 
 def watched_coins(db: Database, chat_id: int) -> list[str]:
-    """The coins this chat watches, as tickers, outside QUICK_COINS, first-seen order."""
+    """The coins this chat watches, as tickers, outside QUICK_COINS, first-seen order: each by the
+    name its watch shows, or, for want of one there, the name other exchanges give that text."""
     watched: list[str] = []
     try:
         rows = db.list_watches(chat_id)
     except Exception:  # noqa: BLE001 — a read blip costs the extra row, never the prompt
         rows = []
     for r in rows:
-        coin = _coin_of(str(r["coin"]))
+        coin = _coin_of(f"${coin_names.name(coin_names.name(str(r['coin']), str(r['exchange'])))}")
         if coin and coin not in QUICK_COINS and coin not in watched:
             watched.append(coin)
     return watched
@@ -671,12 +675,14 @@ def watched_coins(db: Database, chat_id: int) -> list[str]:
 
 def coin_kb(db: Database, chat_id: int, draft: Draft) -> InlineKeyboardMarkup:
     """BTC ETH SOL, then up to three coins this chat watches. Each tap keeps the rest of the line."""
-    watched = watched_coins(db, chat_id)
-    keyboard = [[_button(c, encode("c", replace(draft, coin=c))) for c in QUICK_COINS]]
-    if watched:
-        keyboard.append([_button(c, encode("c", replace(draft, coin=c)))
-                         for c in watched[:MAX_WATCHED_COINS]])
-    return InlineKeyboardMarkup(keyboard)
+    watched = watched_coins(db, chat_id)[:MAX_WATCHED_COINS]
+    return InlineKeyboardMarkup([
+        [_coin_button(c, draft) for c in row] for row in (QUICK_COINS, watched) if row
+    ])
+
+
+def _coin_button(coin: str, draft: Draft) -> InlineKeyboardButton:
+    return _button(coin_names.show(coin), encode("c", replace(draft, coin=coin)))
 
 
 def side_kb(draft: Draft) -> InlineKeyboardMarkup:
@@ -759,12 +765,12 @@ def _unknown_coin(req: CheckRequest) -> tuple[str, Markup]:
     # The coin buttons need the chat's watches; `run_check` has no db here, so this binding shows
     # the three quick coins. The handler's `COPY` is rebound per chat in `_copy_for`.
     draft = replace(req.draft(), coin=None)
-    keyboard = [[_button(c, encode("c", replace(draft, coin=c))) for c in QUICK_COINS]]
+    keyboard = [[_coin_button(c, draft) for c in QUICK_COINS]]
     return messages.check_unknown_coin(req.coin), InlineKeyboardMarkup(keyboard)
 
 
 COPY: Final = CheckCopy(
-    checking=lambda req: messages.check_checking(req.coin, req.side),
+    checking=lambda req: messages.check_checking(coin_names.show_typed(req.coin), req.side),
     answer=lambda req, res: (render_answer(req, res), answer_kb(req)),
     numbers=lambda req, res: (render_numbers(req, res), answer_kb(req)),
     failed=messages.CHECK_FAILED,
@@ -1164,7 +1170,8 @@ async def _advance(
     if draft.coin is None:
         text, markup = messages.CHECK_WHICH_COIN, coin_kb(db, chat_id, draft)
     else:
-        text, markup = messages.check_which_side(draft.coin), side_kb(draft)
+        text = messages.check_which_side(coin_names.show_typed(draft.coin))
+        markup = side_kb(draft)
     try:
         if query is not None:
             await query.edit_message_text(text, reply_markup=markup, disable_web_page_preview=True)
@@ -1222,7 +1229,8 @@ async def on_callback(db: Database, chat_id: int, query: Any) -> None:
             _wait_for(chat_id, pid, _Pending(field, mid, req))
         return
     cached = _ANSWERS.get((chat_id, mid))
-    if cached is not None and cached[0] == req:
+    # the typed word was checked as typed; its buttons hold its name
+    if cached is not None and replace(cached[0], coin=coin_names.name(cached[0].coin)) == req:
         text, markup = COPY.numbers(req, cached[1])
         try:
             await query.edit_message_text(text, reply_markup=markup, disable_web_page_preview=True)
