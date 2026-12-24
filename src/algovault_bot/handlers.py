@@ -285,7 +285,10 @@ async def post_init(app: Application) -> None:
     Best-effort — never block the polling loop on a transient Bot-API error.
 
     TG-CHECK-W1: two lists. The private-chat scope goes FIRST, so the first `set_my_commands_ok`
-    after a deploy is the one carrying `/check` (n = 17) — what the wave's host smoke reads."""
+    after a deploy is the one carrying `/check` (n = 17) — what the wave's host smoke reads.
+
+    TG-COIN-NAMES-W1: the read of the names starts first, so it runs whatever Telegram answers."""
+    coin_names.keep_reading()
     scoped: tuple[tuple[list[BotCommand], BotCommandScopeAllPrivateChats | None, str], ...] = (
         (PRIVATE_COMMANDS, BotCommandScopeAllPrivateChats(), "all_private_chats"),
         (CURATED_COMMANDS, None, "default"),
@@ -615,7 +618,7 @@ def _format_scan_reply(
     # render_scan_digest_line (== the MCP renderScanDigestLine + the /scanwatch digest;
     # single-derivation). The enriched scan carries price + drivers + reasoning per call;
     # the rank lens still SELECTS the universe (rank_value rides in the structured payload).
-    blocks = [render_scan_digest_line(c) for c in non_hold]
+    blocks = [render_scan_digest_line(coin_names.show_in(c)) for c in non_hold]
     return "\n\n".join([f"{header} — {len(non_hold)} actionable:", *blocks])
 
 
@@ -850,7 +853,7 @@ def _format_funding_reply(opps: list, limit: int) -> str:
         return f"{header}\n\nNo funding spreads above threshold right now."
     lines = [f"{header} — {min(len(opps), limit)} found:", ""]
     for o in opps[:limit]:
-        coin = o.get("coin", "?")
+        coin = coin_names.show_in(o).get("coin", "?")
         arb = o.get("bestArb") or {}
         longv = arb.get("longVenue", "?")
         shortv = arb.get("shortVenue", "?")
@@ -2278,6 +2281,10 @@ def register_handlers(app: Application, db: Database) -> None:
         await check.on_text(db, update.effective_chat.id, ctx.bot, update.message)
 
     async def _check_forget(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        # TG-COIN-NAMES-W1 — a minute in which somebody is answered ends with a line. Noted here
+        # because this handler sees every update, ahead of every other.
+        if update.message is not None or update.callback_query is not None:
+            coin_names.answered()
         # TG-FORGIVING-W1 rule 8 — decided here, ONCE per message, before any other group sees
         # it: a private slashless line read as a command clears a waiting /check prompt like a `/`
         # command, is never a prompt's answer, and the free-text handler runs it.
@@ -2574,6 +2581,7 @@ def register_handlers(app: Application, db: Database) -> None:
     # another flow's button clears the waiting prompt first (`FORGET_GROUP`, a group of its own
     # ahead of every other, so it never shares one with the block record).
     app.add_handler(TypeHandler(Update, _check_forget), group=check.FORGET_GROUP)
+    coin_names.use(db.path)  # TG-COIN-NAMES-W1 — the names beside this database
     app.add_handler(CommandHandler("check", _check, block=False))
     app.add_handler(CallbackQueryHandler(_on_check_callback, pattern=check.CALLBACK_PATTERN, block=False))
     app.add_handler(MessageHandler(check.PROMPT_REPLY, _on_check_text, block=False))

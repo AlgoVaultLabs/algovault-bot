@@ -23,7 +23,8 @@ import logging
 import os
 import sys
 import time
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable
 
 from telegram import Bot, InlineKeyboardMarkup
@@ -112,6 +113,12 @@ class WatchRow:
     # TG-WATCH-DEDUP-W1 — the last BUY/SELL this watch delivered; None = nothing to repeat.
     last_sent_call: str | None = None
     last_sent_confidence: int | None = None
+    # TG-COIN-NAMES-W1 — the coin's usual name, given once, when the row is loaded. What the server
+    # and a reader get; the rows, the slot and the ledger keep `coin`. No table: the same text.
+    name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.name = coin_names.name(self.coin, self.exchange)
 
 
 def _row_get(r: Any, key: str) -> Any:
@@ -183,7 +190,8 @@ def format_regime_alert(
     different timeframe, the line under the title says so; equal (or not given) → no line."""
     prev_glyph = REGIME_GLYPH.get(prev or "", "")
     cur_glyph = REGIME_GLYPH.get(current, "")
-    parts = [f"📊 Regime shift: {row.coin} {row.timeframe} on {row.exchange}"]
+    coin = coin_names.show(row.coin, row.exchange)
+    parts = [f"📊 Regime shift: {coin} {row.timeframe} on {row.exchange}"]
     if read_tf is not None and read_tf != row.timeframe:
         parts.append(read_note(read_tf))
     parts += [
@@ -209,7 +217,7 @@ def format_trade_call_alert(
 ) -> str:
     glyph = "🟢" if call == "BUY" else "🔴"
     parts = [
-        f"{glyph} {call}: {row.coin} {row.timeframe} on {row.exchange}",
+        f"{glyph} {call}: {coin_names.show(row.coin, row.exchange)} {row.timeframe} on {row.exchange}",
         f"Confidence: {confidence}  ·  Price: ${price:,.2f}",
         f"Regime: {regime}  ·  Funding: {funding}",
     ]
@@ -367,12 +375,15 @@ def _pick_see_also(
     primary_confidence: int,
     same_tf: str,
     same_exchange: str,
+    own: str | None = None,
 ) -> SeeAlsoCell | None:
     """Apply the BOT-ALERT-IMAGE-W1 See Also filter:
     - primary call must be low confidence (<50%)
     - candidate must match same TF AND same exchange
     - candidate must have confidence ≥ 80%
     - return the highest-confidence match, or None.
+    - TG-COIN-NAMES-W1: ``own`` is the alert's own coin by name; a candidate that
+      is the same coin, by its text or by its name, is no other one. None = not compared.
 
     The upstream cell SHOULD carry `exchange` post-2026-05-08 (signal-MCP
     v1.10.8). For deploy-ordering safety, when `exchange` is missing on the
@@ -398,7 +409,7 @@ def _pick_see_also(
         if conf_int < SEE_ALSO_MIN_CONFIDENCE:
             continue
         coin = cell.get("coin")
-        if not coin:
+        if not coin or (own is not None and own in (coin, coin_names.name(coin))):
             continue
         candidates.append(SeeAlsoCell(
             coin=coin,
@@ -408,7 +419,8 @@ def _pick_see_also(
         ))
     if not candidates:
         return None
-    return max(candidates, key=lambda c: c.confidence)
+    best = max(candidates, key=lambda c: c.confidence)
+    return replace(best, coin=coin_names.show(best.coin))
 
 
 def _build_trade_call_view(
@@ -444,7 +456,7 @@ def _build_trade_call_view(
         quota_used = state.used
         quota_total = state.total
     return TradeCallView(
-        coin=row.coin,
+        coin=coin_names.show(row.coin, row.exchange),
         timeframe=row.timeframe,
         exchange=row.exchange,
         call=(tc_result.get("call") or "").upper(),
@@ -538,7 +550,7 @@ async def process_one_row(
             regime_result = await call_tool_async(
                 mcp,
                 "get_market_regime",
-                {"coin": row.coin, "timeframe": regime_tf, "exchange": row.exchange},
+                {"coin": row.name, "timeframe": regime_tf, "exchange": row.exchange},
             )
             current_regime = regime_result.get("regime", "")
             confidence = _maybe_int(regime_result.get("confidence"))
@@ -671,7 +683,7 @@ async def process_one_row(
                 mcp,
                 "get_trade_call",
                 {
-                    "coin": row.coin,
+                    "coin": row.name,
                     "timeframe": row.timeframe,
                     "exchange": row.exchange,
                     "includeReasoning": True,
@@ -767,6 +779,7 @@ async def process_one_row(
                         primary_confidence=primary_conf,
                         same_tf=row.timeframe,
                         same_exchange=row.exchange,
+                        own=row.name if coin_names.on() else None,
                     )
                     view = _build_trade_call_view(row, tc_result, state, see_also)
                     photo_bytes = render_trade_call_card(view)
@@ -777,7 +790,7 @@ async def process_one_row(
                     # quota-CTA text (URLs clickable) is preserved verbatim
                     # below it; image carries the metric card itself.
                     verdict_line = format_verdict_caption_line(
-                        row.coin, row.timeframe, call, primary_conf, row.exchange
+                        view.coin, row.timeframe, call, primary_conf, row.exchange
                     )
                     caption = compose_caption(verdict_line, cta or None)
                     if await _push_photo(
@@ -1261,7 +1274,41 @@ def _format_scan_digest_push(
         f"🚀Scan digest — top {top_n} perps by {rank_label(rank_by)} on {exchange} @ {tf}"
         f" — {len(enriched)} actionable:"
     )
-    return "\n\n".join([header, *(render_scan_digest_line(c) for c in enriched)])
+    return "\n\n".join(
+        [header, *(render_scan_digest_line(coin_names.show_in(c)) for c in enriched)]
+    )
+
+
+#: TG-COIN-NAMES-W1: a signature of names begins with this; no stored text holds a `|`
+_NAMES_MARK = "names|"
+
+
+def _digest_sig(calls: list[dict[str, Any]]) -> str:
+    """The sorted (coin:call) set of a digest, what `scan_watches.last_sent_sig` keeps. Table on:
+    by name, with the mark."""
+    if coin_names.on():
+        return _names_sig((coin_names.name(str(c.get("coin"))), str(c.get("call"))) for c in calls)
+    return ",".join(
+        f"{c.get('coin')}:{c.get('call')}" for c in sorted(calls, key=lambda c: str(c.get("coin")))
+    )
+
+
+def _names_sig(calls: Iterable[tuple[str, str]]) -> str:
+    return _NAMES_MARK + ",".join(f"{name}:{call}" for name, call in sorted(calls))
+
+
+def _last_sig(saved: str | None, exchange: str) -> str:
+    """The saved signature as `_digest_sig` writes it now: one from before the names holds this
+    exchange's texts, so the first digest after the switch with the same calls is a repeat."""
+    if not saved or not coin_names.on():
+        return (saved or "").removeprefix(_NAMES_MARK)
+    if saved.startswith(_NAMES_MARK):
+        return saved
+    pairs = [part.rpartition(":") for part in saved.split(",")]
+    # by its exchange, then as `_digest_sig` reads the server's answer: a text without a name there
+    return _names_sig(
+        (coin_names.name(coin_names.name(text, exchange)), call) for text, _, call in pairs
+    )
 
 
 async def process_scan_digests(
@@ -1327,10 +1374,7 @@ async def process_scan_digests(
                 # content-dedup signature = the sorted actionable (coin:call) set — a persistent
                 # set re-sends NOTHING; only a NEW/changed set fires (timely, not spammy).
                 bucket = timeframe_bucket_epoch(tf, now)
-                sig = ",".join(
-                    f"{c.get('coin')}:{c.get('call')}"
-                    for c in sorted(non_hold, key=lambda c: str(c.get("coin")))
-                )
+                sig = _digest_sig(non_hold)
                 # All-HOLD round → no actionable BUY/SELL. Suppress the digest entirely
                 # (parity with /watch, silent on HOLD): NO push + NO charge. STILL advance the
                 # TF-bucket, and RESET the dedup sig to '' so a RETURNING set re-fires (X→∅→X).
@@ -1366,7 +1410,7 @@ async def process_scan_digests(
                         continue
                     # Content-dedup: the actionable set is UNCHANGED since last delivery →
                     # advance the bucket, no re-send (fires only on new/changed BUY/SELL).
-                    if sig == (r["last_sent_sig"] or ""):
+                    if sig == _last_sig(r["last_sent_sig"], exchange):
                         counts["scan_skipped_dup"] += 1
                         db.mark_scan_watch_fired(chat_id, top_n, tf, exchange, bucket, rank_by)
                         continue
@@ -1413,6 +1457,16 @@ def main() -> None:
     db_path = os.environ.get("ALGOVAULT_BOT_DB_PATH", DEFAULT_DB_PATH)
     mcp_url = os.environ.get("ALGOVAULT_MCP_URL", "http://127.0.0.1:3000/mcp")
 
+    # TG-COIN-NAMES-W1: the names come first, and what went out by them is the run's last line
+    coin_names.use(db_path)
+    coin_names.refresh()
+    try:
+        _run(token, db_path, mcp_url, bypass_key)
+    finally:
+        coin_names.report()
+
+
+def _run(token: str, db_path: str, mcp_url: str | None, bypass_key: str) -> None:
     started = time.time()
     counts = asyncio.run(run_cycle(token, db_path, mcp_url, bypass_key))
     elapsed = time.time() - started

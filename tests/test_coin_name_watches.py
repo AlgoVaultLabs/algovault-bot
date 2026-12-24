@@ -42,9 +42,10 @@ def both_lists(monkeypatch: pytest.MonkeyPatch, shape: str) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _fresh(monkeypatch: pytest.MonkeyPatch) -> Any:
+def _fresh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     coin_names._reset_for_test()
     check.reset_state()
+    monkeypatch.setenv("ALGOVAULT_BOT_DB_PATH", str(tmp_path / "state.db"))  # the daily digest's way in
     both_lists(monkeypatch, "by_asset")
     yield
     coin_names._reset_for_test()

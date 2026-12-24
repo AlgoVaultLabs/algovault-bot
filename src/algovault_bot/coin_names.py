@@ -16,11 +16,12 @@ a read that fails leaves the table as it is. Nothing here raises into a caller.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
 import tempfile
+import threading
+import time
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -150,11 +151,19 @@ def refresh() -> None:
     _keep(answer, etag)
 
 
-async def keep_reading() -> None:
-    """The bot's read: once a minute for as long as it runs, off the event loop."""
+def keep_reading() -> None:
+    """Start the bot's read: once a minute for as long as it runs, each minute closed by its
+    record (`end_minute`). A thread and not a task: the bot's loop ends without cancelling one, and
+    a stop would log an error each time. Without the key there is nothing to read."""
+    if _headers() is not None:
+        threading.Thread(target=_read_each_minute, name="coin-names", daemon=True).start()
+
+
+def _read_each_minute() -> None:
     while True:
-        await asyncio.to_thread(refresh)
-        await asyncio.sleep(READ_EVERY_S)
+        refresh()
+        time.sleep(READ_EVERY_S)
+        end_minute()
 
 
 def _keep(answer: Any, etag: str | None) -> None:
@@ -209,13 +218,26 @@ def name(text: str, exchange: str | None = None) -> str:
 
 
 def show(text: str, exchange: str | None = None) -> str:
-    """`name`, for a coin that goes out in a message or on a button."""
-    return name(text, exchange)
+    """`name`, for a coin that goes out in a message or on a button: the record counts it."""
+    found = _find(text, exchange)
+    _count(found, text)
+    return found or text
 
 
 def show_typed(word: str, exchange: str | None = None) -> str:
-    """The same for a word somebody typed: the name of the contract it reaches there."""
-    return show(word if exchange is None else stored(word, exchange), exchange)
+    """The same for a word somebody typed: the name of the contract it reaches there. A word
+    without a name stays out of the record: it is theirs, not an exchange's."""
+    text = word if exchange is None else stored(word, exchange)
+    found = _find(text, exchange)
+    _count(found, None)
+    return found or text
+
+
+def show_in(row: dict[str, Any]) -> dict[str, Any]:
+    """One coin's row of a server answer (a scan's call, a funding spread) with its coin as `show`
+    gives it. The answer itself stays as it came."""
+    coin = row.get("coin")
+    return {**row, "coin": show(coin)} if isinstance(coin, str) else row
 
 
 def _find(text: str, exchange: str | None) -> str | None:
@@ -231,6 +253,58 @@ def _find(text: str, exchange: str | None) -> str | None:
     return found if found in table.listed else None
 
 
+# ── the record ───────────────────────────────────────────────────────────────
+#
+# How many coin texts went out by name since the last line, and which went out as stored for want
+# of a name. The server's daily check reads the lines from the journal (OPS-COIN-NAMES-W6).
+
+UNNAMED_MAX = 50
+#: the reader's thread closes the minutes, the bot's loop and its workers count
+_counting = threading.Lock()
+_shown = 0
+_unnamed: set[str] = set()
+_answered = False
+
+
+def _count(found: str | None, unnamed: str | None) -> None:
+    global _shown
+    if not on():
+        return
+    with _counting:
+        if found is not None:
+            _shown += 1
+        elif unnamed is not None:
+            _unnamed.add(unnamed)
+
+
+def answered() -> None:
+    """The bot answers somebody: this minute ends with a line, even one without a coin."""
+    global _answered
+    with _counting:
+        _answered = True
+
+
+def end_minute() -> None:
+    """The line of a minute with an answer in it; an answer that outlived its minute counts here."""
+    if _answered or _shown or _unnamed:
+        report()
+
+
+def report() -> None:
+    """One line of what went out since the last one. With the table off there is none."""
+    global _shown, _answered
+    with _counting:
+        shown, unnamed = _shown, sorted(_unnamed)
+        _shown, _answered = 0, False
+        _unnamed.clear()
+    if on():
+        log.info(json.dumps({
+            "event": "coin_names_shown", "shown": shown, "unnamed": unnamed[:UNNAMED_MAX],
+            "unnamed_more": len(unnamed[UNNAMED_MAX:]),
+        }))
+
+
 def _reset_for_test() -> None:
-    global _state, _db_path
-    _state, _db_path = (_OFF, None), None
+    global _state, _db_path, _shown, _answered
+    _state, _db_path, _shown, _answered = (_OFF, None), None, 0, False
+    _unnamed.clear()

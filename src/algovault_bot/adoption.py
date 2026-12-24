@@ -166,7 +166,11 @@ def onboarding_keyboard() -> InlineKeyboardMarkup:
 
 
 def digest_keyboard(top3: list[dict[str, Any]]) -> InlineKeyboardMarkup | None:
-    """One watch button per top-3 digest setup. None when there are no setups."""
+    """One watch button per top-3 digest setup. None when there are no setups.
+
+    TG-COIN-NAMES-W1: the daily digest's own process has no other way in, so its names are read
+    here (from the file the dispatcher keeps) and its record is written here."""
+    coin_names.use()
     rows: list[list[InlineKeyboardButton]] = []
     for s in top3:
         coin = str(s.get("coin") or s.get("symbol") or "").upper()
@@ -177,6 +181,7 @@ def digest_keyboard(top3: list[dict[str, Any]]) -> InlineKeyboardMarkup | None:
         if not coin:
             continue
         rows.append([_watch_button(coin, tf, exch, SOURCE_DIGEST)])
+    coin_names.report()
     return InlineKeyboardMarkup(rows) if rows else None
 
 

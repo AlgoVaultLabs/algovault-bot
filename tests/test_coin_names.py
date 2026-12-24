@@ -5,7 +5,6 @@ contracts, each with the text a call reaches it by and its usual name.
 """
 from __future__ import annotations
 
-import asyncio
 import gzip
 import json
 import logging
@@ -220,24 +219,41 @@ def test_a_new_process_starts_from_the_file_and_its_etag(server: Server, db_path
     assert coin_names.on()
 
 
-async def test_the_bot_reads_once_a_minute_and_never_on_its_event_loop(
-    monkeypatch: pytest.MonkeyPatch
+class _Stop(BaseException):
+    """Ends the reader's endless loop from its sleep."""
+
+
+def test_the_bot_reads_once_a_minute_in_a_thread_of_its_own(
+    monkeypatch: pytest.MonkeyPatch, server: Server
 ) -> None:
     assert coin_names.READ_EVERY_S == 60
-    threads: list[int] = []
-    waits: list[float] = []
+    did: list[Any] = []
+    ended = threading.Event()
 
-    async def sleep(seconds: float) -> None:
-        waits.append(seconds)
-        if len(waits) == 3:
-            raise asyncio.CancelledError
+    def sleep(seconds: float) -> None:
+        did.append(seconds)
+        if did.count(seconds) == 3:
+            me = threading.current_thread()
+            did.append((me is not threading.main_thread(), me.daemon))
+            ended.set()
+            raise _Stop
 
-    monkeypatch.setattr(coin_names, "refresh", lambda: threads.append(threading.get_ident()))
-    monkeypatch.setattr(coin_names.asyncio, "sleep", sleep)
-    with pytest.raises(asyncio.CancelledError):
-        await coin_names.keep_reading()
-    assert waits == [60, 60, 60] and len(threads) == 3
-    assert threading.get_ident() not in threads
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    monkeypatch.setattr(coin_names, "refresh", lambda: did.append("read"))
+    monkeypatch.setattr(coin_names, "end_minute", lambda: did.append("line"))
+    monkeypatch.setattr(coin_names.time, "sleep", sleep)
+    coin_names.keep_reading()  # returns at once
+    assert ended.wait(5)
+    # a read at once, then one a minute; each minute's line comes after it. A daemon: it holds up no stop.
+    assert did == ["read", 60, "line", "read", 60, "line", "read", 60, (True, True)]
+
+
+def test_without_the_key_there_is_no_reader(monkeypatch: pytest.MonkeyPatch, server: Server) -> None:
+    monkeypatch.delenv("ALGOVAULT_INTERNAL_BYPASS_KEY")
+    before = threading.active_count()
+    monkeypatch.setattr(coin_names, "_read_each_minute", lambda: threading.Event().wait(5))
+    coin_names.keep_reading()
+    assert threading.active_count() == before
 
 
 def test_an_answer_without_an_etag_is_read_whole_each_time(server: Server, db_path: str) -> None:
