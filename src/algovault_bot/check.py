@@ -61,7 +61,7 @@ from telegram import (
 )
 from telegram.ext import filters
 
-from . import asset_universe, messages
+from . import asset_universe, coin_names, messages
 from .alert_engine import call_tool_async
 # THE GRAMMAR's shared half (TG-FORGIVING-W1): one tokenizer, one value layer, one coin reader for
 # every command. The underscore names are /check's own spellings of them, kept so nothing here (or
@@ -87,6 +87,7 @@ from .grammar import (  # noqa: F401 — re-exported: SIZE_MAX_USD … COIN_MAX_
     Field,
     coin_of as _coin_of,
     in_range as _in_range,
+    name_of,
     number as _number,
     pick_coin,
     read_token as _read_token,
@@ -311,8 +312,8 @@ def parse_line(
     ignored too, so the default stands — the answer's first line shows what was checked. It never
     fetches.
     """
-    got = _read_words(words)
     coins = _warm_universe() if universe is None else frozenset(c.upper() for c in universe)
+    got = _read_words(words, coins | frozenset(QUICK_COINS) | {c.upper() for c in known})
     return Draft(
         pick_coin(list(got.candidates), known, coins), got.side,
         DEFAULT_SIZE_USD if got.size is None else got.size, got.leverage, got.stop,
@@ -322,7 +323,8 @@ def parse_line(
 @dataclass(frozen=True)
 class _Words:
     """What `/check` reads from one line before it picks the coin (G1–G5): the side, the values,
-    the coin-shaped words in line order, and the words it reads as nothing at all."""
+    the coin-shaped words in line order, the words it reads as nothing at all, and where a value
+    no marker owns is a usual name too."""
 
     side: Side | None
     size: float | None
@@ -330,11 +332,25 @@ class _Words:
     stop: float | None
     candidates: tuple[str, ...]
     unread: tuple[str, ...]
+    names_too: tuple[int, ...] = ()
 
 
-def _read_words(words: list[str]) -> _Words:
-    """THE reading of a /check line: `parse_line` and `reads_whole_line` both project from it."""
+def _read_words(words: list[str], tracked: Collection[str]) -> _Words:
+    """THE reading of a /check line: `parse_line` and `reads_whole_line` both project from it.
+
+    A value that is also a usual name (`$4`, `USD1`) is the coin of a line that names no `tracked`
+    coin, and a value beside one."""
     tokens = _tokens(words)
+    got = _read_tokens(tokens)
+    if got.names_too and not set(got.candidates) & set(tracked):
+        i = got.names_too[0]
+        name = _coin_of(tokens[i]) or ""
+        rest = _read_tokens(tokens[:i] + tokens[i + 1:])
+        return replace(rest, candidates=(name, *(c for c in rest.candidates if c != name)))
+    return got
+
+
+def _read_tokens(tokens: list[str]) -> _Words:
     lows = [t.lower() for t in tokens]
     exact_side = next((s for t in tokens if (s := _side_of(t, typos=False))), None)
     taken, marked = _claim_marked_values(lows)
@@ -344,6 +360,7 @@ def _read_words(words: list[str]) -> _Words:
             stop = parse_value("stop", value)
     candidates: list[str] = []
     unread: list[str] = []
+    names_too: list[int] = []
     side: Side | None = exact_side
     size: float | None = None
     leverage: float | None = None
@@ -357,6 +374,8 @@ def _read_words(words: list[str]) -> _Words:
             side = typo
             continue
         if _VALUE_SHAPED.fullmatch(low):  # G5
+            if name_of(token) is not None:
+                names_too.append(i)
             if low.endswith("%"):
                 continue
             if _LEVERAGE_SHAPED.fullmatch(low):
@@ -371,15 +390,18 @@ def _read_words(words: list[str]) -> _Words:
             unread.append(token)
         elif coin not in candidates:
             candidates.append(coin)
-    return _Words(side, size, leverage, stop, tuple(candidates), tuple(unread))
+    return _Words(
+        side, size, leverage, stop, tuple(candidates), tuple(unread), tuple(names_too)
+    )
 
 
 def reads_whole_line(words: list[str], tracked: Collection[str]) -> bool:
     """TG-FORGIVING-W1 rule 8 for a slashless `check …` line: `/check` reads every word — a side,
     a value or its marker, a timeframe, a filler word — and each coin-shaped word is one of
     `tracked`, at least one. The very reading `parse_line` makes (one derivation, review 1 R5)."""
-    got = _read_words(words)
     listed = {c.upper() for c in tracked}
+    got = _read_words(words, listed)
+    listed |= coin_names.names()  # `HL` too: no word of a check names an exchange
     return bool(got.candidates) and not got.unread and set(got.candidates) <= listed
 
 
@@ -427,7 +449,8 @@ def decode(data: str | None) -> tuple[str, Draft] | None:
     if len(parts) != 7 or parts[0] != "chk" or parts[1] not in _ACTS:
         return None
     _, act, coin, side, size, lev, stop = parts
-    coin_ok = None if coin == "-" else _coin_of(coin)
+    # with `$`, as a name of one letter is read (`_coin_of`): without a table it changes nothing
+    coin_ok = None if coin == "-" else _coin_of(f"${coin}")
     if coin != "-" and coin_ok != coin:
         return None
     if side != "-" and side not in _CODE_SIDE:

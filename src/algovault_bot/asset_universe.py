@@ -19,6 +19,10 @@ rather than crashing. 5-minute in-process cache mirrors ``coverage_nudge``.
 TG-FORGIVING-W1: ``coin_list()`` is the typed commands' read of the same cache — warm, else one
 fetch bounded by ``COIN_LIST_TIMEOUT_S``, else None (the caller falls back to coin shapes).
 ``warm_coins()`` is its cache-only half, for paths that must never wait.
+
+TG-COIN-NAMES-W1: ``byAsset`` has two shapes, today's one row per recorded name and, from the
+server's switch on, one row per asset with its recorded names in ``coins``. Both are read, with and
+without the table of usual names; with it, every word of the table is a coin too.
 """
 
 from __future__ import annotations
@@ -30,7 +34,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
 
+from . import coin_names
 from .mcp_client import McpClient, McpError, from_env
+from .validators import EXCHANGES
 
 log = logging.getLogger(__name__)
 
@@ -89,16 +95,37 @@ _in_flight: Future[dict[str, Any] | None] | None = None
 _in_flight_lock = threading.Lock()
 
 
-def warm_coins() -> frozenset[str] | None:
-    """The coin list as the cache holds it right now, or None when the cache is cold or past its
-    TTL. It never fetches."""
+def recorded_names(asset: str, row: Any) -> list[str]:
+    """The names calls were recorded under in one row of the public list, most calls first: its
+    `coins`, or the row's own name when it has none."""
+    coins = row.get("coins") if isinstance(row, dict) else None
+    return [str(c) for c in coins] if isinstance(coins, list) and coins else [asset]
+
+
+def _coin_words(by_asset: dict[str, Any]) -> frozenset[str]:
+    """Every word that is a coin: the list's rows, the names they were recorded under and the
+    table's words. An exchange's own word is one only when calls were recorded under it (ASTER):
+    `/call hl` keeps meaning Hyperliquid, and `$HL` is the coin."""
+    recorded = {c.upper() for asset, row in by_asset.items() for c in recorded_names(asset, row)}
+    named = {str(asset).upper() for asset in by_asset} | coin_names.words()
+    return frozenset(recorded | (named - EXCHANGES))
+
+
+def _warm_list() -> dict[str, Any] | None:
     perf = _cached_perf
     if not isinstance(perf, dict) or time.time() - _cached_at >= _CACHE_TTL_SECONDS:
         return None
     by_asset = perf.get("byAsset")
-    if not isinstance(by_asset, dict) or not by_asset:
+    return by_asset if isinstance(by_asset, dict) and by_asset else None
+
+
+def warm_coins() -> frozenset[str] | None:
+    """The coin list as the cache holds it right now, or None when the cache is cold or past its
+    TTL and there is no table of names either. It never fetches."""
+    by_asset = _warm_list()
+    if by_asset is None and not coin_names.on():
         return None
-    return frozenset(str(k).upper() for k in by_asset)
+    return _coin_words(by_asset or {})
 
 
 def coin_list(timeout_s: float | None = None) -> frozenset[str] | None:
@@ -107,9 +134,8 @@ def coin_list(timeout_s: float | None = None) -> frozenset[str] | None:
     flight is shared, never repeated); on failure or timeout the warm cache, then None — the
     caller then reads coin shapes (`COIN_RE`). It never raises: a command is never blocked on it."""
     global _in_flight
-    warm = warm_coins()
-    if warm is not None:
-        return warm
+    if _warm_list() is not None:
+        return warm_coins()
     limit = COIN_LIST_TIMEOUT_S if timeout_s is None else timeout_s
     with _in_flight_lock:
         if _in_flight is None or _in_flight.done():

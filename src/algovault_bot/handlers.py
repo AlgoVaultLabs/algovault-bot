@@ -43,8 +43,8 @@ from telegram.ext import (
 from datetime import datetime, timezone
 
 from . import (
-    adoption, asset_universe, batch, chat_member, check, grammar, keyboards, messages, referral,
-    referral_client, remove_picker, signin, signin_token, wizard,
+    adoption, asset_universe, batch, chat_member, check, coin_names, grammar, keyboards, messages,
+    referral, referral_client, remove_picker, signin, signin_token, wizard,
 )
 from .messages import STARS_INTEREST_TOAST
 from .admin import handle_stats as admin_handle_stats
@@ -1055,7 +1055,10 @@ class WatchSpec:
         """The pending spec's raw form of one dimension (`commit_watch_batch` re-parses it)."""
         if getattr(self, f"{dim}_is_all"):
             return batch.ALL_TOKEN
-        return ",".join(getattr(self, dim) or ())
+        words = getattr(self, dim) or ()
+        if dim == "coins" and coin_names.on():  # `$ALL` is the coin, `all` is every coin
+            words = [f"${w}" if batch.is_all(w) else w for w in words]
+        return ",".join(words)
 
 
 def watch_spec(db: Database, chat_id: int, spec: WatchSpec) -> BatchReply:
@@ -1196,7 +1199,7 @@ def read_unwatch(
     exchange = got.value("exchange") if "exchange" in got.typed else None
     removes = _reads_whole(got) and bool(
         (coins or "coin" in got.all_of) and (timeframe is not None or "timeframe" in got.all_of)
-    )
+    ) and set(coins) <= set(watched)
     only = remove_picker.WatchFilter(
         coin=coins[0] if len(coins) == 1 else None, timeframe=timeframe, exchange=exchange
     )

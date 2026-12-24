@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from typing import Final
 
+from . import coin_names
 from .capabilities import BOT_TOOL_SURFACE
 
 
@@ -104,6 +105,8 @@ class ValidationError(ValueError):
 
 
 def normalize_coin(raw: str) -> str:
+    if (name := coin_names.typed(raw)) is not None:
+        return name
     coin = raw.strip().upper()
     if not COIN_RE.match(coin):
         raise ValidationError(

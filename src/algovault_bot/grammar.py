@@ -28,6 +28,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
+from . import coin_names
 from .capabilities import recognized_rank_tokens
 from .scan_digest import VALID_CADENCES
 from .validators import (
@@ -258,9 +259,25 @@ def tokens(words: list[str]) -> list[str]:
 # ── the coin reader (G6) ────────────────────────────────────────────────────────────────────────
 
 
+def name_of(token: str) -> str | None:
+    """A usual name, whole: before a quote ending is cut (`EURUSD`) and at any length up to
+    `COIN_MAX_LEN`. One letter, or digits alone, is a word of the line and only a name with `$`."""
+    name = coin_names.typed(token)
+    if name is None or _marked(token):
+        return name
+    return name if len(name) > 1 and not name.isdigit() else None
+
+
+def _marked(token: str) -> bool:
+    return token.strip().startswith("$")
+
+
 def coin_of(token: str) -> str | None:
     """A token that can be a ticker → the ticker (`$eth` → ETH, `BTCUSDT` → BTC, `btc/usdt` →
-    BTC, `BTC-PERP` → BTC), else None. The shape `/check` has always read."""
+    BTC, `BTC-PERP` → BTC), else None. The shape `/check` has always read. A usual name counts
+    first (`name_of`)."""
+    if (name := name_of(token)) is not None:
+        return name
     t = token.strip().lstrip("$#").upper()
     stripped = _QUOTE_SUFFIX.sub("", t)
     if len(stripped) >= 2:
@@ -440,7 +457,10 @@ CoinSource = CoinList | Callable[[], CoinList]
 
 
 def _coin_candidate(token: str) -> str | None:
-    """A coin-shaped word for every command but /check: `coin_of`'s ticker, inside `COIN_RE`."""
+    """A coin-shaped word for every command but /check: a usual name, else `coin_of`'s ticker
+    inside `COIN_RE`."""
+    if (name := name_of(token)) is not None:
+        return name
     coin = coin_of(token)
     return coin if coin is not None and COIN_RE.fullmatch(coin) else None
 
@@ -468,6 +488,8 @@ def read(
     unknown: list[str] = []
     claimed: list[str] = []
     candidates: list[str] = []
+    #: exchange words typed with `$`: the coin of that name, which the coin list leaves out
+    named: set[str] = set()
     ambiguous: list[str] = []
     n_all = 0
     tf_seen = 0
@@ -491,6 +513,14 @@ def read(
     while i < len(toks):
         tok, low = toks[i], lows[i]
         step = 1
+        if "coin" in has and _marked(tok) and (coin := name_of(tok)) is not None:
+            # `$ALL`, `$ON`, `$4`, `$HL`: with `$` a usual name is the coin, whatever else it says
+            if coin not in candidates:
+                candidates.append(coin)
+            if coin in EXCHANGES:
+                named.add(coin)
+            i += step
+            continue
         if "lens" in has and (lens := lens_of(low)) is not None:
             put("lens", lens)
         elif "cadence" in has and low == "every" and i + 1 < len(toks) and (
@@ -547,7 +577,7 @@ def read(
         hits: list[str] = []
         if coin_list is not None:
             listed = {c.upper() for c in coin_list}
-            hits = [c for c in candidates if c in listed]
+            hits = [c for c in candidates if c in listed or c in named]
             if not hits:
                 # a venue that is also a coin (ASTER, HTX) is the coin only when it is on the
                 # list and the line names no other coin on it

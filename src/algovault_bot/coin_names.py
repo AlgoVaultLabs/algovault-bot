@@ -29,7 +29,6 @@ from typing import Any
 
 import httpx
 
-from .db import DEFAULT_DB_PATH
 from .entitlement_client import HTTP_TIMEOUT, _headers
 from .referral_client import _referral_base
 
@@ -37,6 +36,8 @@ log = logging.getLogger(__name__)
 
 ROUTE = "/api/bot/coin-names"
 READ_EVERY_S = 60.0
+#: the longest name a typed word or a button is read as
+TYPED_MAX = 20
 
 _ByExchange = Mapping[str, Mapping[str, str]]
 
@@ -105,6 +106,8 @@ def _file(db_path: str) -> Path:
 
 def use(db_path: str | None = None) -> None:
     """Start from the last good answer beside this database (the service's own by default)."""
+    from .db import DEFAULT_DB_PATH  # deferred: db reaches validators, which reads names here
+
     global _db_path, _state
     _db_path = db_path or os.environ.get("ALGOVAULT_BOT_DB_PATH", DEFAULT_DB_PATH)
     try:
@@ -186,6 +189,12 @@ def names() -> frozenset[str]:
 def words() -> frozenset[str]:
     """Every word that is a coin: the usual names and every old text."""
     return _state[0].words
+
+
+def typed(word: str) -> str | None:
+    """The usual name this typed word is, in any case and with or without `$`, else None."""
+    found = word.strip().lstrip("$#").upper()
+    return found if found in _state[0].listed and len(found) <= TYPED_MAX else None
 
 
 def stored(word: str, exchange: str) -> str:

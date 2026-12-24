@@ -28,7 +28,7 @@ from telegram.ext import (
 )
 from telegram.warnings import PTBUserWarning
 
-from . import check, keyboards, messages
+from . import check, coin_names, keyboards, messages
 from .notices import MoneyNotice
 from .reply import send_reply
 from .validators import ValidationError, normalize_coin
@@ -172,7 +172,8 @@ def build_watch_conversation(
                 f"❌ {e}\nType a ticker:", reply_markup=ForceReply(selective=True)
             )
             return W_COIN
-        if coin not in set(get_universe()):  # validated against the live 710+ universe
+        # validated against the live 710+ universe; a usual name is always one of its coins
+        if coin not in coin_names.names() and coin not in set(get_universe()):
             await update.message.reply_text(
                 f"❌ {coin} isn't a tracked perp. Type another ticker:",
                 reply_markup=ForceReply(selective=True),
